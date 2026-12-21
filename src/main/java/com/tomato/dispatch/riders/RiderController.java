@@ -12,6 +12,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.tomato.dispatch.dispatch.DispatchService;
+import com.tomato.dispatch.dispatch.dto.AcceptOfferResponse;
 import com.tomato.dispatch.riders.dto.LocationPingRequest;
 import com.tomato.dispatch.riders.dto.NearbyRidersResponse;
 import com.tomato.dispatch.riders.dto.RiderLocationResponse;
@@ -31,9 +33,11 @@ import jakarta.validation.Valid;
 public class RiderController {
 
     private final RiderService riderService;
+    private final DispatchService dispatchService;
 
-    public RiderController(RiderService riderService) {
+    public RiderController(RiderService riderService, DispatchService dispatchService) {
         this.riderService = riderService;
+        this.dispatchService = dispatchService;
     }
 
     @PostMapping("/{id}/location")
@@ -60,6 +64,24 @@ public class RiderController {
             @AuthenticationPrincipal AuthUser actor,
             @PathVariable UUID id) {
         return riderService.getOffers(actor, id);
+    }
+
+    @PostMapping("/{id}/offers/{offerId}/accept")
+    @Operation(summary = "Atomically accept a dispatch offer", description = """
+            Claims the offer if it is still `PENDING` and unexpired, checks rider capacity,
+            assigns the order, and creates the unique active assignment row.
+
+            - Late accept after the 30s timeout returns `409 OFFER_EXPIRED`.
+            - Order already assigned to another rider returns `409 ORDER_ALREADY_ASSIGNED`.
+            - Rider already at capacity returns `409 RIDER_AT_CAPACITY`.
+
+            Allowed for the rider addressed by the offer or an admin.
+            """)
+    public AcceptOfferResponse acceptOffer(
+            @AuthenticationPrincipal AuthUser actor,
+            @PathVariable UUID id,
+            @PathVariable UUID offerId) {
+        return dispatchService.acceptOffer(actor, id, offerId);
     }
 
     @GetMapping("/{id}")

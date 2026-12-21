@@ -12,17 +12,28 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 
 /**
  * A dispatch offer sent to one rider for one order. Offers expire after a short
- * window; the accept path claims them atomically (Day 4).
+ * window; the accept path claims them atomically.
+ * <p>
+ * {@code pendingOrderId} holds {@code orderId} while {@code status = PENDING}
+ * and {@code null} otherwise. The unique constraint guarantees at most one
+ * active {@code PENDING} offer per order even if multiple dispatch workers run
+ * concurrently.
  */
 @Entity
-@Table(name = "offers", indexes = {
-        @Index(name = "idx_offers_rider_status", columnList = "rider_id,status"),
-        @Index(name = "idx_offers_order", columnList = "order_id")
-})
+@Table(name = "offers",
+        uniqueConstraints = @UniqueConstraint(
+                name = "uk_offers_pending_order", columnNames = "pending_order_id"),
+        indexes = {
+                @Index(name = "idx_offers_rider_status", columnList = "rider_id,status"),
+                @Index(name = "idx_offers_order", columnList = "order_id"),
+                @Index(name = "idx_offers_status_expires", columnList = "status,expires_at")
+        })
 public class Offer {
 
     @Id
@@ -48,11 +59,24 @@ public class Offer {
     @Column(name = "responded_at")
     private Instant respondedAt;
 
+    @Column(name = "pending_order_id")
+    private UUID pendingOrderId;
+
     @PrePersist
     void onCreate() {
         if (createdAt == null) {
             createdAt = Instant.now();
         }
+        syncPendingOrderId();
+    }
+
+    @PreUpdate
+    void onUpdate() {
+        syncPendingOrderId();
+    }
+
+    private void syncPendingOrderId() {
+        this.pendingOrderId = this.status == OfferStatus.PENDING ? this.orderId : null;
     }
 
     public UUID getId() {
@@ -65,6 +89,7 @@ public class Offer {
 
     public void setOrderId(UUID orderId) {
         this.orderId = orderId;
+        syncPendingOrderId();
     }
 
     public UUID getRiderId() {
@@ -81,6 +106,7 @@ public class Offer {
 
     public void setStatus(OfferStatus status) {
         this.status = status;
+        syncPendingOrderId();
     }
 
     public Instant getExpiresAt() {
@@ -105,5 +131,9 @@ public class Offer {
 
     public void setRespondedAt(Instant respondedAt) {
         this.respondedAt = respondedAt;
+    }
+
+    public UUID getPendingOrderId() {
+        return pendingOrderId;
     }
 }
