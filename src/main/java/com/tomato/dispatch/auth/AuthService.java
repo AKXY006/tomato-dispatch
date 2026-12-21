@@ -11,8 +11,11 @@ import com.tomato.dispatch.auth.dto.LoginRequest;
 import com.tomato.dispatch.auth.dto.RegisterRequest;
 import com.tomato.dispatch.auth.dto.UserResponse;
 import com.tomato.dispatch.common.ApiException;
+import com.tomato.dispatch.config.AppProperties;
+import com.tomato.dispatch.domain.RiderProfile;
 import com.tomato.dispatch.domain.Role;
 import com.tomato.dispatch.domain.User;
+import com.tomato.dispatch.repository.RiderProfileRepository;
 import com.tomato.dispatch.repository.UserRepository;
 import com.tomato.dispatch.security.AuthUser;
 import com.tomato.dispatch.security.JwtService;
@@ -21,13 +24,21 @@ import com.tomato.dispatch.security.JwtService;
 public class AuthService {
 
     private final UserRepository userRepository;
+    private final RiderProfileRepository riderProfileRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
+    private final AppProperties properties;
 
-    public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, JwtService jwtService) {
+    public AuthService(UserRepository userRepository,
+            RiderProfileRepository riderProfileRepository,
+            PasswordEncoder passwordEncoder,
+            JwtService jwtService,
+            AppProperties properties) {
         this.userRepository = userRepository;
+        this.riderProfileRepository = riderProfileRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
+        this.properties = properties;
     }
 
     @Transactional
@@ -47,6 +58,13 @@ public class AuthService {
         user.setPhone(request.phone() == null || request.phone().isBlank() ? null : request.phone().trim());
         user.setRole(request.role());
         userRepository.save(user);
+        if (user.getRole() == Role.RIDER) {
+            RiderProfile profile = new RiderProfile();
+            profile.setUserId(user.getId());
+            profile.setCapacity(properties.riders().capacity());
+            profile.setActiveOrders(0);
+            riderProfileRepository.save(profile);
+        }
         return tokenResponse(user);
     }
 

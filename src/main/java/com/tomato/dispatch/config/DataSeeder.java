@@ -10,8 +10,10 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import com.tomato.dispatch.domain.RiderProfile;
 import com.tomato.dispatch.domain.Role;
 import com.tomato.dispatch.domain.User;
+import com.tomato.dispatch.repository.RiderProfileRepository;
 import com.tomato.dispatch.repository.UserRepository;
 
 /**
@@ -25,11 +27,16 @@ public class DataSeeder implements ApplicationRunner {
 
     private final AppProperties properties;
     private final UserRepository userRepository;
+    private final RiderProfileRepository riderProfileRepository;
     private final PasswordEncoder passwordEncoder;
 
-    public DataSeeder(AppProperties properties, UserRepository userRepository, PasswordEncoder passwordEncoder) {
+    public DataSeeder(AppProperties properties,
+            UserRepository userRepository,
+            RiderProfileRepository riderProfileRepository,
+            PasswordEncoder passwordEncoder) {
         this.properties = properties;
         this.userRepository = userRepository;
+        this.riderProfileRepository = riderProfileRepository;
         this.passwordEncoder = passwordEncoder;
     }
 
@@ -49,19 +56,26 @@ public class DataSeeder implements ApplicationRunner {
 
     private void ensureUser(String rawEmail, String password, String fullName, Role role) {
         String email = rawEmail.trim().toLowerCase(Locale.ROOT);
-        if (userRepository.existsByEmailIgnoreCase(email)) {
-            return;
+        User user = userRepository.findByEmailIgnoreCase(email).orElse(null);
+        if (user == null) {
+            if (password == null || password.length() < 8) {
+                log.warn("Skipping seed for {}: password must be at least 8 characters", email);
+                return;
+            }
+            user = new User();
+            user.setEmail(email);
+            user.setPasswordHash(passwordEncoder.encode(password));
+            user.setFullName(fullName);
+            user.setRole(role);
+            user = userRepository.save(user);
+            log.info("Seeded {} account {}", role, email);
         }
-        if (password == null || password.length() < 8) {
-            log.warn("Skipping seed for {}: password must be at least 8 characters", email);
-            return;
+        if (role == Role.RIDER && riderProfileRepository.findByUserId(user.getId()).isEmpty()) {
+            RiderProfile profile = new RiderProfile();
+            profile.setUserId(user.getId());
+            profile.setCapacity(properties.riders().capacity());
+            profile.setActiveOrders(0);
+            riderProfileRepository.save(profile);
         }
-        User user = new User();
-        user.setEmail(email);
-        user.setPasswordHash(passwordEncoder.encode(password));
-        user.setFullName(fullName);
-        user.setRole(role);
-        userRepository.save(user);
-        log.info("Seeded {} account {}", role, email);
     }
 }
