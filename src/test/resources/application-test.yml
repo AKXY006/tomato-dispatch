@@ -26,3 +26,8 @@ app:
     ttl: PT1H
   demo:
     enabled: false
+  riders:
+    offline-threshold: PT60S
+    capacity: 3
+    location-store: memory
+    sweep-enabled: false
