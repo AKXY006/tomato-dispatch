@@ -22,6 +22,9 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - [Auth flow](#auth-flow)
 - [Orders API](#orders-api)
 - [Riders API](#riders-api)
+- [Dispatch API](#dispatch-api)
+- [Live Tracking (SSE)](#live-tracking-sse)
+- [Payments Webhook](#payments-webhook)
 - [Error format](#error-format)
 - [Required contract status](#required-contract-status)
 - [Tests](#tests)
@@ -67,7 +70,22 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - `GET /api/riders/nearby` (admin-only) queries nearest online (and optionally available) riders via Redis `GEOSEARCH`.
 - Automatic `RiderProfile` creation when a `RIDER` registers or is seeded.
 
-**Next days:** dispatch worker, live tracking, payments, AI support, eval hooks. See [Roadmap](#roadmap).
+**Day 4 — dispatch worker, concurrency, atomic accept (done):**
+
+- Async dispatch via queue (`RedisDispatchQueue` on Redis Streams `dispatch:ready` with consumer group `dispatch-workers`, `InMemoryDispatchQueue` in tests). `OrderService` publishes `OrderReadyEvent` consumed strictly `AFTER_COMMIT` — dispatch never runs inside the HTTP request.
+- `DispatchWorker` background threads run `GEOSEARCH` (expanding candidate search if the closest batch is saturated), skip offline/full riders, balance across `activeOrders + pendingOffers < capacity`, and create a `PENDING` offer with a 30s TTL (`uk_offers_pending_order` prevents duplicate pending offers per order).
+- `POST /api/riders/{id}/offers/{offerId}/accept` combines a Redis Lua order lock (`SET NX PX` + atomic compare-and-delete unlock) with conditional SQL updates (`claimOffer` checks `expires_at > now()`, `reserveCapacity` checks `active_orders < capacity`, `assignRider` checks `status = READY AND rider_id IS NULL`) and a DB unique constraint (`uk_assignments_active_order`) on `assignments.active_order_id`.
+- Late accept returns `409 OFFER_EXPIRED`; full rider returns `409 RIDER_AT_CAPACITY` (and cancels the pending offer immediately so the order re-dispatches); `DELIVERED`/`CANCELLED` releases the active assignment and rider capacity.
+- `OfferExpirySweeper` expires overdue offers and re-enqueues unassigned `READY` orders so the next nearest rider gets offered.
+
+**Day 5 — live tracking (SSE), ETA, signed payments webhook (done):**
+
+- `GET /api/orders/{id}/track` streams `text/event-stream` events (`snapshot`, `assigned`, `status`, `location`, plus `: heartbeat` comments every 15s) to the customer, restaurant, assigned rider, or admin.
+- `EtaCalculator` computes `eta_seconds` and `distance_km` from haversine distance / average urban speed + handover buffer, recomputed on every rider GPS ping (`null` once `DELIVERED`/`CANCELLED`).
+- `TrackingEvent` rows persist committed timeline snapshots (`REQUIRES_NEW` transaction) for Day 6 AI support tools.
+- `POST /api/payments/webhook` verifies `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` over the **raw body bytes** with a 300s replay window and constant-time comparison (`MessageDigest.isEqual`), de-duplicates `event_id` via unique `webhook_events`, checks exact order total match, and unlocks `PLACED -> ACCEPTED` on `payment.succeeded`.
+
+**Next day:** AI support (`POST /api/support/ask`), eval hooks (`POST /api/eval/actors`), 200-order/100-rider simulator, live deploy. See [Roadmap](#roadmap).
 
 ---
 
@@ -185,6 +203,14 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `RIDER_SWEEP_INTERVAL` | Background offline-sweep delay | `PT10S` |
 | `RIDER_LOCATION_STORE` | `redis` (prod/local) or `memory` (tests) | `redis` |
 | `RIDER_SWEEP_ENABLED` | Enable scheduled offline sweeper | `true` |
+| `DISPATCH_OFFER_TTL` | Offer acceptance timeout | `PT30S` |
+| `DISPATCH_RADIUS_KM` | Nearest-rider search radius | `5.0` |
+| `DISPATCH_QUEUE_TYPE` | `redis` (Streams) or `memory` (tests) | `redis` |
+| `DISPATCH_WORKER_ENABLED` | Start async dispatch & expiry workers | `true` |
+| `TRACKING_AVERAGE_SPEED_KMH` | Urban speed used for ETA | `25.0` |
+| `TRACKING_HANDOVER_BUFFER_SECONDS` | Handover buffer added to ETA | `120` |
+| `PAYMENT_WEBHOOK_SECRET` | HMAC secret (**set to `whsec_aiopen_r2_test` on eval deploy**) | dev-only placeholder |
+| `PAYMENT_WEBHOOK_REPLAY_WINDOW` | Max allowed `|now - t|` on webhooks | `PT300S` |
 | `EVAL_ENABLED` | Enable evaluation hooks | `false` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins or `*` | `*` |
 
@@ -405,6 +431,60 @@ Allowed for the rider themselves or an admin. Returns only `PENDING`, non-expire
 
 ---
 
+## Dispatch API
+
+When an order transitions to `READY`, an `OrderReadyEvent` is published and enqueued strictly `AFTER_COMMIT` onto Redis Streams (`dispatch:ready`). Background worker threads pick the nearest available rider and create a 30-second offer.
+
+### Accept an offer
+
+```bash
+curl -X POST http://localhost:8080/api/riders/<riderId>/offers/<offerId>/accept \
+  -H "Authorization: Bearer <riderToken>"
+```
+
+- `200 OK`: `{"offerId": "...", "orderId": "...", "riderId": "...", "status": "ACCEPTED", "acceptedAt": "..."}`
+- `409 OFFER_EXPIRED`: accepted after the 30s TTL
+- `409 ORDER_ALREADY_ASSIGNED`: another rider won the order
+- `409 RIDER_AT_CAPACITY`: rider already holds `capacity` active orders (offer is cancelled immediately so the order re-dispatches)
+
+---
+
+## Live Tracking (SSE)
+
+```bash
+curl -N http://localhost:8080/api/orders/<orderId>/track \
+  -H "Authorization: Bearer <customerToken>"
+```
+
+Events (`text/event-stream`):
+
+- `snapshot` — sent immediately on subscribe (`order_id`, `status`, `rider_id`, `rider_location`, `distance_km`, `eta_seconds`, `timestamp`)
+- `assigned` — sent when a rider accepts the order
+- `status` — sent on every status change (`DELIVERED` / `CANCELLED` omits `eta_seconds` and closes the stream)
+- `location` — sent on every rider GPS ping with updated `distance_km` and `eta_seconds`
+- `: heartbeat` comment every 15s keeps connections open through proxies
+
+Note: standard browser `EventSource` cannot attach an `Authorization` header; use `fetch()` streaming or `curl -N -H "Authorization: Bearer <token>"`.
+
+---
+
+## Payments Webhook
+
+```text
+POST /api/payments/webhook
+X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
+Content-Type: application/json
+
+{"id":"evt_123","type":"payment.succeeded","data":{"order_id":"<uuid>","amount":598.00}}
+```
+
+- Forged/tampered signatures and timestamps outside `PAYMENT_WEBHOOK_REPLAY_WINDOW` (300s) return `401`.
+- Duplicate `id` values return `200 {"status":"duplicate",...}` without re-applying.
+- Mismatched amounts return `400 AMOUNT_MISMATCH`.
+- Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` on the evaluation deployment.
+
+---
+
 ## Error format
 
 Every error uses the same JSON envelope:
@@ -444,16 +524,16 @@ The security entry point and access-denied handler use the same envelope, so cli
 | `POST /api/orders` (with `Idempotency-Key`) | ✅ Day 2 |
 | `POST /api/orders/:id/status` | ✅ Day 2 |
 | `POST /api/riders/:id/location` | ✅ Day 3 |
-| `POST /api/riders/:id/offers/:offerId/accept` | Day 4 |
+| `POST /api/riders/:id/offers/:offerId/accept` | ✅ Day 4 |
 | `GET /api/orders/:id` | ✅ Day 2 |
-| `GET /api/orders/:id/track` (SSE) | Day 5 |
+| `GET /api/orders/:id/track` (SSE) | ✅ Day 5 |
 | `GET /docs` | ✅ Day 1 |
 | `POST /api/eval/actors` (flag-gated) | Day 6 |
 | `GET /api/riders/:id/offers` | ✅ Day 3 |
-| `POST /api/payments/webhook` (HMAC) | Day 5 |
+| `POST /api/payments/webhook` (HMAC) | ✅ Day 5 |
 | `POST /api/support/ask` | Day 6 |
 
-Implemented so far: Day 1 auth/docs/errors, Day 2 orders/state machine/idempotency, and Day 3 rider locations/offline sweep/offers lookup.
+Implemented so far: Days 1–5 (auth/docs/errors, orders/state machine/idempotency, rider locations/offline sweep/offers, async dispatch worker & atomic accept, SSE tracking + ETA, signed payment webhooks).
 
 ---
 
@@ -463,11 +543,10 @@ Implemented so far: Day 1 auth/docs/errors, Day 2 orders/state machine/idempoten
 mvn test
 ```
 
-- **33 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis location-store unit tests).
-- Uses H2 in PostgreSQL mode and `InMemoryLocationStore` (`app.riders.location-store=memory`); PostgreSQL and Redis are **not** required for tests.
-- Auth coverage: registration, duplicate email, validation envelope, malformed JSON, role restrictions, login, `/me`, missing token, unknown path, root redirect.
-- Order coverage: server-calculated totals, idempotent replay with no duplicate row, key reuse with a different payload, missing key, invalid payloads/coordinates, access control, illegal transitions, payment gate, amount mismatch, full lifecycle, cancellation rules, role enforcement.
-- Rider coverage: automatic `RiderProfile` creation, location ping & online status, coordinate validation, RBAC, nearest-rider sorting & capacity filtering, 60s silence boundary & sweep eviction, exact `GET /api/riders/:id/offers` contract, and mocked Redis `GEOADD`/`GEOSEARCH`/Lua sweep argument verification.
+- **53 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 5 payment webhook + 3 SSE tracking).
+- Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, and `InMemoryDispatchQueue`; PostgreSQL and Redis are **not** required for tests.
+- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.
 
 ---
 
@@ -484,6 +563,11 @@ src/main/java/com/tomato/dispatch/
 │   └── dto/
 ├── riders/          # location store (Redis GEO + ZSET + Lua sweep), offline sweeper, offers lookup
 │   └── dto/
+├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept
+│   └── dto/
+├── tracking/        # SSE emitter hub, ETA calculator, timeline persistence
+│   └── dto/
+├── payments/        # HMAC signature verifier, idempotent webhook handler
 ├── repository/      # Spring Data repositories
 ├── security/        # JWT service, filter, entry point, access denied handler
 └── web/             # root redirect
@@ -537,9 +621,9 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 | 1 | Skeleton, auth/roles, validation, error envelope, Swagger, Docker, tests | ✅ Done |
 | 2 | Orders, state machine, idempotent creation | ✅ Done |
 | 3 | Rider profiles, Redis GEO location ingest, offline detection, offers API | ✅ Done |
-| 4 | Dispatch worker, 30s offers, atomic accept, capacity, race tests | ⏳ Next |
-| 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ⏳ Planned |
-| 6 | AI support with tool calls, eval hooks, simulator, deployment, docs | ⏳ Planned |
+| 4 | Dispatch worker, 30s offers, atomic accept, capacity, race tests | ✅ Done |
+| 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ✅ Done |
+| 6 | AI support with tool calls, eval hooks, simulator, deployment, docs | ⏳ Next |
 
 **Good-to-have (if time allows):** batching two orders per rider, surge-aware assignment, rate limiting.
 

@@ -1,6 +1,6 @@
 # Architecture — Tomato Dispatch
 
-This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–3)** and what is **planned for Days 4–6**.
+This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–5)** and what is **planned for Day 6**.
 
 ---
 
@@ -61,9 +61,9 @@ This document describes the system design, data model, concurrency strategy, and
 | `config` | Security, CORS, OpenAPI, properties, demo/admin seeding | ✅ Implemented |
 | `orders` | Order creation, idempotency, state machine, status updates | ✅ Implemented (Day 2) |
 | `riders` | Rider profile, capacity, location ingest, offline sweep, offers list | ✅ Implemented (Day 3) |
-| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, accept | Planned Day 4 |
-| `tracking` | SSE subscriptions, ETA computation, event fan-out | Planned Day 5 |
-| `payments` | HMAC webhook verification, idempotent event processing | Planned Day 5 |
+| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept | ✅ Implemented (Day 4) |
+| `tracking` | SSE subscriptions, ETA computation, event fan-out | ✅ Implemented (Day 5) |
+| `payments` | HMAC webhook verification, idempotent event processing | ✅ Implemented (Day 5) |
 | `support` | Grounded AI answers via tool calls, delay classification | Planned Day 6 |
 | `eval` | Flag-gated actor factory for automated tests | Planned Day 6 |
 
@@ -213,7 +213,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 7. Dispatch and concurrency (planned Day 4)
+## 7. Dispatch and concurrency (implemented Day 4)
 
 **Flow:**
 
@@ -277,7 +277,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 9. Live tracking and ETA (planned Day 5)
+## 9. Live tracking and ETA (implemented Day 5)
 
 - `GET /api/orders/:id/track` returns `text/event-stream` (SSE).
 - On subscribe, the server sends the current snapshot (`status`, `rider_location`, `eta_seconds`) and then pushes updates on:
@@ -291,7 +291,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 10. Payments (planned Day 5)
+## 10. Payments (implemented Day 5)
 
 - `POST /api/payments/webhook` accepts `{ "id", "type": "payment.succeeded", "data": { "order_id", "amount" } }`.
 - Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
@@ -349,6 +349,6 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 1 | Auth, roles, validation, error envelope, docs, Docker, tests | 10/10 integration tests pass; `/docs` and `/actuator/health` work against real Postgres + Redis |
 | 2 | Orders, state machine, idempotency | ✅ 12 order tests pass; duplicate `Idempotency-Key` returns same order; illegal transitions and unpaid accept rejected |
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
-| 4 | Dispatch worker + atomic accept | Race test: 100 riders / 300 orders, zero double assignment; late accept returns 409 |
-| 5 | SSE tracking + ETA, payments webhook | Live events arrive; forged and replayed webhooks rejected |
+| 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
+| 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
 | 6 | AI support, eval hooks, simulator, deploy | Live URL passes smoke test; README + ARCHITECTURE complete |

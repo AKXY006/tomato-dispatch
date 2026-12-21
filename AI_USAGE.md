@@ -73,4 +73,19 @@ This project is built with AI assistance as a pair-programming tool. This log re
 
 ---
 
-_Future entries will be appended on Days 4–6._
+### 2026-12-22 — Day 4 & Day 5: dispatch concurrency, SSE tracking, payments webhook
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Dispatch model & atomicity | Drafted `Assignment` (`uk_assignments_active_order`), `Offer.pendingOrderId` (`uk_offers_pending_order`), conditional SQL updates (`claimOffer`, `reserveCapacity`, `releaseCapacity`, `assignRider`, `cancelPendingOffer`), `OrderReadyEvent` `AFTER_COMMIT` listener | Verified DB-level uniqueness works identically on PostgreSQL and H2 |
+| Async queue & Lua guard | Drafted `DispatchQueue`, `RedisDispatchQueue` (Redis Streams `dispatch:ready` + consumer group), `InMemoryDispatchQueue`, `DispatchGuard`, `RedisDispatchGuard` (`SET NX PX` + Lua compare-and-delete), `DispatchWorker`, `OfferExpirySweeper` | Caught and fixed `maxCandidates=20` saturation bug and full-rider offer cancellation via the 100 riders / 300 orders test |
+| Live tracking (SSE) | Drafted `TrackingEvent`, `EtaCalculator`, `TrackingService`, `TrackingEventListener`, `TrackingController` (`GET /api/orders/{id}/track`) with heartbeats and O(1) unsubscribed ping fast-path | Fixed `SecurityConfig` `DispatcherType.ASYNC, ERROR` permit-all for SSE completion and `REQUIRES_NEW` transaction for `AFTER_COMMIT` timeline persistence |
+| Payment webhook | Drafted `Payment`, `WebhookEvent` (unique `event_id`), `PaymentSignatureVerifier` (raw-body HMAC-SHA256, 300s replay window, constant-time compare), `PaymentWebhookService`, `PaymentWebhookController` | Verified Jackson 3 (`tools.jackson.databind`) compatibility and exact `X-Signature` contract |
+| Tests | Drafted `DispatchFlowTest` (5), `DispatchRaceTest` (5, incl. 100/300 sim), `RedisDispatchGuardTest` (2), `PaymentWebhookTest` (5), `TrackingFlowTest` (3) | Ran `mvn test` — **53/53 passing** |
+| Docs | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log | Checked contract status, env vars, and test counts |
+
+**Outcome:** Day 4 & Day 5 scope complete; 53/53 tests pass.
+
+---
+
+_Future entries will be appended on Day 6._
