@@ -1,0 +1,28 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:tomato;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: 100ms
+
+management:
+  health:
+    redis:
+      enabled: false
+
+app:
+  jwt:
+    secret: test-secret-0123456789abcdef0123456789abcdef
+    ttl: PT1H
+  demo:
+    enabled: false
