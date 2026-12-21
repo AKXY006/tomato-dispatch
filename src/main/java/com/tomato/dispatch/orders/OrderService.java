@@ -10,11 +10,14 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.tomato.dispatch.common.ApiException;
 import com.tomato.dispatch.config.AppProperties;
+import com.tomato.dispatch.dispatch.OrderReadyEvent;
+import com.tomato.dispatch.domain.OfferStatus;
 import com.tomato.dispatch.domain.Order;
 import com.tomato.dispatch.domain.OrderItem;
 import com.tomato.dispatch.domain.OrderStatus;
@@ -25,10 +28,14 @@ import com.tomato.dispatch.domain.User;
 import com.tomato.dispatch.orders.dto.CreateOrderRequest;
 import com.tomato.dispatch.orders.dto.OrderItemRequest;
 import com.tomato.dispatch.orders.dto.OrderResponse;
+import com.tomato.dispatch.repository.AssignmentRepository;
+import com.tomato.dispatch.repository.OfferRepository;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.OrderStatusEventRepository;
+import com.tomato.dispatch.repository.RiderProfileRepository;
 import com.tomato.dispatch.repository.UserRepository;
 import com.tomato.dispatch.security.AuthUser;
+import com.tomato.dispatch.tracking.OrderStatusChangedEvent;
 
 @Service
 public class OrderService {
@@ -38,13 +45,27 @@ public class OrderService {
     private final OrderRepository orderRepository;
     private final OrderStatusEventRepository statusEventRepository;
     private final UserRepository userRepository;
+    private final AssignmentRepository assignmentRepository;
+    private final OfferRepository offerRepository;
+    private final RiderProfileRepository riderProfileRepository;
+    private final ApplicationEventPublisher eventPublisher;
     private final AppProperties properties;
 
-    public OrderService(OrderRepository orderRepository, OrderStatusEventRepository statusEventRepository,
-            UserRepository userRepository, AppProperties properties) {
+    public OrderService(OrderRepository orderRepository,
+            OrderStatusEventRepository statusEventRepository,
+            UserRepository userRepository,
+            AssignmentRepository assignmentRepository,
+            OfferRepository offerRepository,
+            RiderProfileRepository riderProfileRepository,
+            ApplicationEventPublisher eventPublisher,
+            AppProperties properties) {
         this.orderRepository = orderRepository;
         this.statusEventRepository = statusEventRepository;
         this.userRepository = userRepository;
+        this.assignmentRepository = assignmentRepository;
+        this.offerRepository = offerRepository;
+        this.riderProfileRepository = riderProfileRepository;
+        this.eventPublisher = eventPublisher;
         this.properties = properties;
     }
 
@@ -106,6 +127,7 @@ public class OrderService {
 
         orderRepository.saveAndFlush(order);
         statusEventRepository.save(OrderStatusEvent.of(order.getId(), null, OrderStatus.PLACED, actor.id()));
+        eventPublisher.publishEvent(new OrderStatusChangedEvent(order.getId(), OrderStatus.PLACED, null));
         return new CreateOrderResult(OrderResponse.from(order), false);
     }
 
@@ -159,6 +181,7 @@ public class OrderService {
         }
 
         Instant now = Instant.now();
+        UUID assignedRiderId = order.getRiderId();
         order.setStatus(target);
         switch (target) {
             case ACCEPTED -> order.setAcceptedAt(now);
@@ -166,8 +189,6 @@ public class OrderService {
             case PICKED_UP -> {
                 order.setPickedUpAt(now);
                 if (order.getRiderId() == null && actor.role() == Role.RIDER) {
-                    // Until the dispatch worker assigns a rider (Day 4), the rider
-                    // performing pickup becomes the assigned rider.
                     order.setRiderId(actor.id());
                 }
             }
@@ -177,9 +198,27 @@ public class OrderService {
                 // PLACED is only set at creation.
             }
         }
-        orderRepository.save(order);
-        statusEventRepository.save(OrderStatusEvent.of(order.getId(), current, target, actor.id()));
-        return OrderResponse.from(order);
+        Order savedOrder = orderRepository.saveAndFlush(order);
+        statusEventRepository.save(OrderStatusEvent.of(savedOrder.getId(), current, target, actor.id()));
+        eventPublisher.publishEvent(
+                new OrderStatusChangedEvent(savedOrder.getId(), target, savedOrder.getRiderId()));
+        OrderResponse response = OrderResponse.from(savedOrder);
+
+        if (target == OrderStatus.READY) {
+            // Enqueued AFTER_COMMIT by DispatchEventListener — never dispatched inside HTTP.
+            eventPublisher.publishEvent(new OrderReadyEvent(savedOrder.getId()));
+        } else if (target == OrderStatus.PICKED_UP) {
+            offerRepository.cancelPendingOffersForOrder(
+                    savedOrder.getId(), OfferStatus.PENDING, OfferStatus.CANCELLED, now);
+        } else if (target == OrderStatus.DELIVERED || target == OrderStatus.CANCELLED) {
+            offerRepository.cancelPendingOffersForOrder(
+                    savedOrder.getId(), OfferStatus.PENDING, OfferStatus.CANCELLED, now);
+            int released = assignmentRepository.deactivateByOrderId(savedOrder.getId(), now);
+            if (released > 0 && assignedRiderId != null) {
+                riderProfileRepository.releaseCapacity(assignedRiderId, now);
+            }
+        }
+        return response;
     }
 
     /**

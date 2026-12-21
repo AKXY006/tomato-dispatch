@@ -19,6 +19,8 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
+import jakarta.servlet.DispatcherType;
+
 import com.tomato.dispatch.security.JwtAuthenticationFilter;
 import com.tomato.dispatch.security.RestAccessDeniedHandler;
 import com.tomato.dispatch.security.RestAuthenticationEntryPoint;
@@ -40,6 +42,7 @@ public class SecurityConfig {
                         .authenticationEntryPoint(authenticationEntryPoint)
                         .accessDeniedHandler(accessDeniedHandler))
                 .authorizeHttpRequests(auth -> auth
+                        .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/", "/error", "/docs", "/docs/**", "/swagger-ui/**",
                                 "/swagger-ui.html", "/v3/api-docs/**")

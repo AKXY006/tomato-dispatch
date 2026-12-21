@@ -30,6 +30,7 @@ import com.tomato.dispatch.riders.dto.RiderOfferItem;
 import com.tomato.dispatch.riders.dto.RiderOffersResponse;
 import com.tomato.dispatch.riders.dto.RiderStatusResponse;
 import com.tomato.dispatch.security.AuthUser;
+import com.tomato.dispatch.tracking.TrackingService;
 
 @Service
 public class RiderService {
@@ -41,6 +42,7 @@ public class RiderService {
     private final RiderProfileRepository riderProfileRepository;
     private final OfferRepository offerRepository;
     private final UserRepository userRepository;
+    private final TrackingService trackingService;
     private final AppProperties properties;
     private final Clock clock;
 
@@ -48,12 +50,14 @@ public class RiderService {
             RiderProfileRepository riderProfileRepository,
             OfferRepository offerRepository,
             UserRepository userRepository,
+            TrackingService trackingService,
             AppProperties properties,
             Clock clock) {
         this.locationStore = locationStore;
         this.riderProfileRepository = riderProfileRepository;
         this.offerRepository = offerRepository;
         this.userRepository = userRepository;
+        this.trackingService = trackingService;
         this.properties = properties;
         this.clock = clock;
     }
@@ -72,6 +76,7 @@ public class RiderService {
 
         Instant now = Instant.now(clock);
         locationStore.updateLocation(riderId, request.lat(), request.lng(), now);
+        trackingService.onRiderLocation(riderId, request.lat(), request.lng(), now);
         return new RiderLocationResponse(riderId, request.lat(), request.lng(), true, now);
     }
 
