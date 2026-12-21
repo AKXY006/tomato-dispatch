@@ -1,0 +1,352 @@
+# Architecture — Tomato Dispatch
+
+This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–2)** and what is **planned for Days 3–6**.
+
+---
+
+## 1. Goals and constraints
+
+- 50,000 orders/day in one city (~0.6 orders/sec average, with 5–10× peaks at meal times).
+- When an order becomes `READY`, the nearest free rider must receive an offer within seconds.
+- No order may be assigned to two riders; no rider may exceed their capacity.
+- Riders ping every 5 seconds; silent for 60 seconds means offline.
+- Customers see rider location and status live, with an updating ETA.
+- Payments are confirmed by a signed mock-provider webhook.
+- AI support answers from real order data only — never invents a status.
+- Single deployable with clear modules is acceptable.
+
+---
+
+## 2. High-level architecture
+
+```text
+                         ┌──────────────────────────────┐
+  Customer / Restaurant  │         Spring Boot 4        │
+  Rider / Admin / Tests  │                              │
+        │                │  ┌────────┐  ┌────────────┐  │
+        │ HTTPS + JWT    │  │  Auth  │  │   Orders   │  │
+        └───────────────▶│  └────────┘  └─────┬──────┘  │
+                         │                    │         │
+                         │  ┌────────────┐    │ enqueue │
+                         │  │  Riders    │    ▼         │
+                         │  └─────┬──────┘  Redis       │
+                         │        │ GEO     Streams     │
+                         │        │         │           │
+                         │        │    ┌────▼────────┐  │
+                         │        │    │  Dispatch   │  │
+                         │        │    │   worker    │  │
+                         │        │    └────┬────────┘  │
+                         │        │         │ offers    │
+                         │  ┌─────▼─────────▼───────┐  │
+                         │  │  Realtime gateway SSE │  │
+                         │  └───────────┬───────────┘  │
+                         │  ┌───────────▼───────────┐  │
+                         │  │ Payments │ AI Support  │  │
+                         │  └───────────┬───────────┘  │
+                         └──────────────┼──────────────┘
+                                        │
+                              ┌─────────▼─────────┐
+                              │   PostgreSQL      │
+                              │ users, orders,    │
+                              │ offers, payments  │
+                              └───────────────────┘
+```
+
+### Modules
+
+| Module | Responsibility | Status |
+|---|---|---|
+| `auth` / `security` | JWT issue/verify, roles, register/login/me, filter chain | ✅ Implemented |
+| `common` | Error envelope, exception handler, validation mapping | ✅ Implemented |
+| `config` | Security, CORS, OpenAPI, properties, demo/admin seeding | ✅ Implemented |
+| `orders` | Order creation, idempotency, state machine, status updates | ✅ Implemented (Day 2) |
+| `riders` | Rider profile, capacity, location ingest, offers list | Planned Day 3 |
+| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, accept | Planned Day 4 |
+| `tracking` | SSE subscriptions, ETA computation, event fan-out | Planned Day 5 |
+| `payments` | HMAC webhook verification, idempotent event processing | Planned Day 5 |
+| `support` | Grounded AI answers via tool calls, delay classification | Planned Day 6 |
+| `eval` | Flag-gated actor factory for automated tests | Planned Day 6 |
+
+---
+
+## 3. Authentication and roles
+
+- **JWT HS256**, stateless. Claims: `sub` (user UUID), `email`, `role`, `iat`, `exp`.
+- Token lifetime is configurable (`JWT_TTL`, default 24h).
+- Passwords hashed with **BCrypt** (cost 10).
+- Roles: `CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`.
+- `JwtAuthenticationFilter` validates the signature, loads the user from PostgreSQL, rejects inactive users, and sets authorities `ROLE_<role>`.
+- Public routes: `/api/auth/register`, `/api/auth/login`, `/docs/**`, `/v3/api-docs/**`, `/actuator/health/**`, `/api/payments/webhook` (HMAC-protected instead), and `/api/eval/**` (guarded by `EVAL_ENABLED` at the controller).
+- Admin routes are restricted with `hasRole("ADMIN")`; method security is enabled for finer checks.
+- Self-registration cannot create `ADMIN`.
+
+**Trade-off:** loading the user on every request costs one indexed query, but it makes deactivation and role changes take effect immediately. If needed later, a short-lived cache can remove that query.
+
+---
+
+## 4. Error contract
+
+Every error — including 401/403 produced inside the security filter chain — returns:
+
+```json
+{
+  "timestamp": "...",
+  "status": 400,
+  "code": "VALIDATION_FAILED",
+  "message": "Request validation failed.",
+  "path": "/api/auth/register",
+  "errors": [{"field": "email", "message": "must be a valid email address"}]
+}
+```
+
+- `@RestControllerAdvice` handles controller and validation errors.
+- `RestAuthenticationEntryPoint` and `RestAccessDeniedHandler` write the same JSON from the filter chain.
+- Unexpected exceptions are logged server-side and returned as `INTERNAL_ERROR` without leaking stack traces.
+
+---
+
+## 5. Data model
+
+### Implemented (Days 1–2)
+
+**`app_users`**
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `email` | varchar(254) | Unique, stored lowercase |
+| `password_hash` | varchar(100) | BCrypt |
+| `full_name` | varchar(120) | |
+| `phone` | varchar(20) | Optional |
+| `role` | varchar(20) | Enum, indexed |
+| `active` | boolean | |
+| `created_at`, `updated_at` | timestamptz | UTC |
+
+**`orders`**
+
+| Column | Type / Notes |
+|---|---|
+| `id` | UUID PK |
+| `customer_id`, `restaurant_id` | UUID, indexed |
+| `rider_id` | UUID nullable (set by dispatch on Day 4, or by the picking-up rider before then) |
+| `status` | `PLACED`, `ACCEPTED`, `READY`, `PICKED_UP`, `DELIVERED`, `CANCELLED` |
+| `payment_status` | `PENDING`, `SUCCEEDED`, `FAILED` |
+| `total` | `numeric(12,2)`, calculated server-side from items |
+| `idempotency_key` | varchar(255); **unique together with `customer_id`** |
+| `request_hash` | SHA-256 of the canonical request body, used to detect key reuse with a different payload |
+| `delivery_address`, `dropoff_lat`, `dropoff_lng`, `notes` | Optional delivery details |
+| `created_at`, `updated_at` | UTC |
+| `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at`, `cancelled_at` | Set on the matching transition |
+
+Constraints/indexes: `uk_orders_customer_idempotency (customer_id, idempotency_key)`, indexes on customer, restaurant, and status.
+
+**`order_items`**
+
+`id` (UUID PK), `order_id` (FK, indexed), `name`, `quantity`, `unit_price`, `line_total`, `sort_order`.
+
+**`order_status_events`** (append-only audit trail)
+
+`id` (UUID PK), `order_id` (indexed), `from_status` (nullable for the initial `PLACED` event), `to_status`, `actor_id`, `created_at`.
+
+### Planned (Days 3–6)
+
+**`offers`**
+
+| Column | Notes |
+|---|---|
+| `id` | UUID PK |
+| `order_id`, `rider_id` | FKs |
+| `status` | `PENDING`, `ACCEPTED`, `EXPIRED`, `DECLINED`, `CANCELLED` |
+| `expires_at` | `created_at + 30 seconds` |
+| `created_at` | UTC |
+
+Index on `(order_id, status)` and `(rider_id, status)`.
+
+**`assignments`** (one active assignment per order)
+
+| Column | Notes |
+|---|---|
+| `order_id` | FK, **unique where `active = true`** |
+| `rider_id` | FK |
+| `active` | boolean |
+| `accepted_at` | UTC |
+
+PostgreSQL partial unique index:
+
+```sql
+CREATE UNIQUE INDEX uq_active_assignment_per_order
+    ON assignments (order_id) WHERE active = true;
+```
+
+**`payments`** and **`webhook_events`**
+
+- `payments`: `id`, `order_id`, `amount`, `status`, `provider_event_id`.
+- `webhook_events`: `event_id` **unique** — makes webhook handling idempotent under retries.
+
+**`tracking_events`**: append-only timeline (`order_id`, `status`, `lat`, `lng`, `created_at`).
+
+**Rider location state** lives in Redis, not PostgreSQL:
+
+- `GEO` key `riders:geo` — `GEOADD riders:geo lng lat <riderId>` on every ping.
+- Hash `rider:last_seen` — `HSET` timestamp per rider.
+- `rider:status:<id>` — online/offline and active order count (atomic counter).
+
+---
+
+## 6. Order state machine (implemented Day 2)
+
+```text
+PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERED
+   │           │
+   └───────────┴──▶ CANCELLED
+```
+
+- Transitions are validated in `OrderService`; illegal transitions return `409 INVALID_TRANSITION`.
+- **Actors:** `ACCEPTED`/`READY` by the owning restaurant or admin; `PICKED_UP`/`DELIVERED` by a rider (the assigned rider once dispatch assigns one) or admin; `CANCELLED` by the owning customer, owning restaurant, or admin. Wrong actor returns `403 FORBIDDEN`.
+- **Cancellation** is only allowed from `PLACED` or `ACCEPTED`. Once food is `READY`, cancellation is rejected.
+- **Payment gate:** `PLACED -> ACCEPTED` requires `paymentStatus = SUCCEEDED`; otherwise `409 PAYMENT_REQUIRED`. The gate can be disabled with `REQUIRE_PAYMENT_BEFORE_ACCEPT=false` for local manual testing.
+- **Concurrency:** every transition locks the order row with `SELECT ... FOR UPDATE`, so two concurrent transitions (for example accept + cancel) are serialized and the second sees the updated status.
+- **Idempotent creation:** `POST /api/orders` requires `Idempotency-Key`. `(customer_id, idempotency_key)` is unique in PostgreSQL. The same key with the same canonical request hash returns the original order (`Idempotent-Replayed: true`); the same key with a different payload returns `409 IDEMPOTENCY_KEY_REUSED`. Concurrent requests with the same key race on the unique constraint; the loser catches `DataIntegrityViolationException` and resolves the winner's order as a replay.
+- Every transition appends a row to `order_status_events` for audit, tracking, and AI support.
+- **Server-calculated total:** `sum(quantity * unitPrice)`, stored with scale 2. Client-sent totals are ignored.
+- `markPaymentSucceeded` / `markPaymentFailed` are the internal hooks the payment webhook handler will call on Day 5 after signature verification and event de-duplication.
+
+---
+
+## 7. Dispatch and concurrency (planned Day 4)
+
+**Flow:**
+
+1. `PATCH/POST /api/orders/:id/status` marks the order `READY` and pushes a job to a Redis Stream (`dispatch:ready`). Nothing is dispatched in the HTTP request.
+2. A single-flight worker consumes the stream and looks for the nearest available rider inside a radius using `GEOSEARCH riders:geo FROMMEMBER ... BYRADIUS ... ASC`.
+3. It creates an offer with a **30-second expiry** and notifies the rider.
+4. When the rider accepts, the server atomically claims the offer and assigns the order.
+5. If the offer expires or is declined, the worker offers the order to the next rider.
+
+**Preventing double assignment**
+
+- Offer claim is a single conditional update inside a transaction:
+
+  ```sql
+  UPDATE offers
+     SET status = 'ACCEPTED', accepted_at = now()
+   WHERE id = :offerId
+     AND status = 'PENDING'
+     AND expires_at > now()
+  RETURNING order_id, rider_id;
+  ```
+
+  If it updates 0 rows, the offer is expired, already accepted, or cancelled.
+
+- The unique partial index `uq_active_assignment_per_order` is the database-level backstop: even if two transactions raced, only one insert succeeds.
+- **Capacity** is checked atomically before assignment:
+
+  ```sql
+  UPDATE riders
+     SET active_orders = active_orders + 1
+   WHERE id = :riderId
+     AND active_orders < capacity;
+  ```
+
+  Zero rows updated means the rider is full; the transaction rolls back and the order is re-queued.
+
+**Late accept after timeout**
+
+- The accept endpoint checks `expires_at > now()` in the same conditional update. If the deadline has passed, it returns `409 OFFER_EXPIRED` and does not assign the rider. The worker may already have offered the order to someone else; the unique assignment constraint guarantees only one rider wins.
+
+**Worker safety**
+
+- Redis Streams consumer groups give at-least-once delivery; the worker is idempotent (creating an offer for an order that already has an active offer is a no-op).
+- A sweep job expires overdue offers and re-queues the order if it is still `READY` and unassigned.
+
+---
+
+## 8. Location writes at scale (planned Day 3)
+
+- Every rider ping (one per 5 seconds) performs only:
+  - `GEOADD riders:geo <lng> <lat> <riderId>` — O(log N);
+  - `HSET rider:last_seen <riderId> <epochMs>` — O(1).
+- No PostgreSQL write on the ping path.
+- A lightweight scheduled sweep marks riders offline when `now - last_seen > 60s` and removes them from the available set.
+- At 1,000 riders, pings are ~200 writes/sec — easily handled by a single Redis instance.
+- If the city grows, shard `riders:geo` by city/geohash cell; the API stays the same.
+
+**Why Redis GEO instead of PostGIS:** the hot path is writes + nearest-neighbour queries, both native and very fast in Redis; PostgreSQL keeps durable business state. Trade-off: Redis is not the source of truth for history — optional periodic snapshots can be persisted if analytics need them.
+
+---
+
+## 9. Live tracking and ETA (planned Day 5)
+
+- `GET /api/orders/:id/track` returns `text/event-stream` (SSE).
+- On subscribe, the server sends the current snapshot (`status`, `rider_location`, `eta_seconds`) and then pushes updates on:
+  - rider location pings for the assigned rider;
+  - order status changes.
+- Heartbeat comment every 15 seconds keeps proxies from closing idle connections.
+- **ETA** = haversine distance from rider to drop-off ÷ rolling average speed (with a floor) + a small handover buffer. Recomputed on every ping; `null`/omitted when no rider is assigned or the order is delivered/cancelled.
+- Access check: only the order's customer, its restaurant, the assigned rider, or an admin may subscribe.
+
+**Why SSE over WebSocket:** updates are one-way server → client, SSE works over plain HTTP, reconnects automatically, and is simpler to test with `curl`.
+
+---
+
+## 10. Payments (planned Day 5)
+
+- `POST /api/payments/webhook` accepts `{ "id", "type": "payment.succeeded", "data": { "order_id", "amount" } }`.
+- Header: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+- Verification:
+  1. Parse `t` and `v1`.
+  2. Reject if `|now - t| > 300 seconds` (replay window).
+  3. Recompute HMAC over the **raw request body** and compare using a constant-time comparison.
+  4. Store `event_id` in `webhook_events` with a unique constraint; duplicate deliveries return `200` without re-applying.
+- Only a verified `payment.succeeded` for the matching amount marks the payment succeeded and allows the order to proceed.
+
+---
+
+## 11. AI support (planned Day 6)
+
+- `POST /api/support/ask` answers questions like “where is my order?” and “why is it late?”.
+- The model is given **tools** that read real data:
+  - `get_order(order_id)` — status, timestamps, restaurant, ETA;
+  - `get_tracking_events(order_id)` — timeline;
+  - `get_delay_reasons(order_id)` — prep delay, no rider available, rider delay, traffic, weather, payment failure.
+- The prompt forbids inventing a status: if a tool returns no data, the answer says it cannot find the order.
+- A deterministic fallback (no LLM key configured) produces the same grounded answers from templates, so the endpoint always works.
+- Delay classification for ops returns a structured reason per delayed order.
+
+---
+
+## 12. Trade-offs
+
+| Decision | Benefit | Cost / mitigation |
+|---|---|---|
+| Modular monolith, one deployable | Simple deploy, single transaction boundary, easy to test | Modules must stay decoupled; extract later if needed |
+| PostgreSQL for business state | Strong constraints (unique assignment, idempotency) | Hot location path kept out of Postgres |
+| Redis GEO for rider locations | O(log N) nearest queries, cheap high-frequency writes | Extra infrastructure; accept 5s ping cadence |
+| JWT stateless auth | No server session store | Revocation needs short TTL or a denylist; DB lookup per request catches deactivation |
+| SSE for tracking | Simple, proxy-friendly, auto-reconnect | One-way only (sufficient for tracking) |
+| Async dispatch via Redis Streams | HTTP requests stay fast; retries and backpressure | At-least-once delivery requires idempotent worker |
+| UUID primary keys | Safe to generate client-side / across services | Slightly larger indexes; acceptable at this scale |
+| Demo accounts behind `DEMO_SEED` | Reviewers can log in instantly | Off by default; never enabled with real secrets |
+
+---
+
+## 13. Capacity sanity check (50k orders/day)
+
+- Average: ~0.58 orders/sec; peak (10×): ~6 orders/sec.
+- Dispatch work per order: a few Redis reads and one offer row — well within a single worker.
+- Rider pings at 1,000 riders: ~200 writes/sec to Redis.
+- PostgreSQL sees order/offer/payment writes only, not pings.
+- Horizontal scaling path: run multiple stateless app instances; Redis Streams consumer group distributes dispatch; Postgres constraints keep assignment safe.
+
+---
+
+## 14. Day-by-day mapping
+
+| Day | Deliverable | Verification |
+|---|---|---|
+| 1 | Auth, roles, validation, error envelope, docs, Docker, tests | 10/10 integration tests pass; `/docs` and `/actuator/health` work against real Postgres + Redis |
+| 2 | Orders, state machine, idempotency | ✅ 12 order tests pass; duplicate `Idempotency-Key` returns same order; illegal transitions and unpaid accept rejected |
+| 3 | Location ingest, offline detection, offers list | Nearest query works; silent rider goes offline after 60s |
+| 4 | Dispatch worker + atomic accept | Race test: 100 riders / 300 orders, zero double assignment; late accept returns 409 |
+| 5 | SSE tracking + ETA, payments webhook | Live events arrive; forged and replayed webhooks rejected |
+| 6 | AI support, eval hooks, simulator, deploy | Live URL passes smoke test; README + ARCHITECTURE complete |

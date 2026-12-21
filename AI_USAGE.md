@@ -1,0 +1,62 @@
+# AI Usage Log
+
+This project is built with AI assistance as a pair-programming tool. This log records what the AI helped with, what was reviewed or changed by hand, and the guardrails used. It is updated as the build progresses.
+
+## Tools
+
+| Tool | Model | Role |
+|---|---|---|
+| OpenCode (coding agent) | DeepSeek V4.1 Flash | Scaffolding, code generation, tests, documentation drafts |
+| Human author (Akshay Kumar) | — | Requirements, design decisions, review, verification, deployment |
+
+## Guardrails
+
+- No real secrets are given to the AI or committed to the repository. `.env` is git-ignored; only `.env.example` with placeholders is committed.
+- Every generated behaviour has a test or a manual check before it is considered done.
+- Concurrency-critical code (dispatch claim, capacity checks, webhook verification) is reviewed line by line and covered by dedicated tests.
+- The AI does not invent API endpoints or statuses: the contract comes from the brief and is kept exactly.
+
+## Log
+
+### 2026-12-21 — Day 1: foundation
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Project skeleton | Generated Spring Initializr project (Java 21, Spring Boot 4.2.1, Maven) with web, security, JPA, Redis, validation, actuator starters | Checked dependency set and package layout |
+| Dependencies | Added springdoc 3.2.1, jjwt 0.13.0, H2 test dependency | Verified versions resolve and compile |
+| Auth | Drafted `User` entity, `AuthService`, `AuthController`, JWT service/filter, security config, role rules | Reviewed role restrictions, password hashing, token claims, 401/403 behaviour |
+| Validation and errors | Drafted request DTO validation and `GlobalExceptionHandler` plus security error writers | Verified every error path returns the same envelope |
+| Tests | Drafted 10 MockMvc integration tests | Ran `mvn test` — 10/10 passing |
+| Docker and config | Drafted `Dockerfile`, `docker-compose.yml`, `.env.example`, `application.yml` | Ran against real PostgreSQL 16 + Redis 7; checked `/actuator/health`, `/docs`, register/login |
+| Docs | Drafted `README.md`, `ARCHITECTURE.md`, `AI_USAGE.md` | Corrected details, checked against the brief and submission checklist |
+
+**Prompts used (summarised):**
+
+1. “Build Day 1 of the Tomato dispatch backend: Spring Boot skeleton, JWT auth with four roles, validation, one error format, Swagger at `/docs`, eval flag, Docker, tests.”
+2. “Follow the submission checklist: README with setup, `.env.example`, test logins, feature status, AI usage log; ARCHITECTURE.md with diagram, data model, trade-offs; exact endpoint names.”
+3. “Add integration tests for registration, login, validation errors, and protected endpoints.”
+
+**Outcome:** Day 1 scope complete; tests pass; app verified against PostgreSQL and Redis.
+
+### 2026-12-21 — Day 2: orders, state machine, idempotency
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Order data model | Drafted `Order`, `OrderItem`, `OrderStatusEvent`, `OrderStatus`, `PaymentStatus` entities with unique `(customer_id, idempotency_key)` and indexes | Reviewed constraints, cascade rules, and timestamp fields |
+| Idempotent creation | Drafted `OrderService.create` with canonical request hashing, replay detection, key-reuse conflict, and race handling on `DataIntegrityViolationException` | Reviewed replay semantics and concurrent-request fallback |
+| State machine | Drafted transition table, role checks, cancellation rules, payment gate, and `SELECT ... FOR UPDATE` locking | Verified every legal/illegal path and actor rule |
+| Payment hooks | Drafted `markPaymentSucceeded` / `markPaymentFailed` for the Day 5 webhook | Verified amount check and idempotency |
+| API layer | Drafted `OrderController` endpoints and OpenAPI descriptions | Checked status codes, `Idempotent-Replayed` header, exact paths from the brief |
+| Tests | Drafted 12 MockMvc integration tests for orders | Ran `mvn test` — 22/22 passing; smoke-tested against PostgreSQL 16 + Redis 7 |
+| Docs | Updated README, ARCHITECTURE, and this log | Checked contract status and examples |
+
+**Prompts used (summarised):**
+
+1. “Implement Day 2: `POST /api/orders` with `Idempotency-Key`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, order state machine with cancellation rules, server-calculated total.”
+2. “Add integration tests for idempotent replay, key reuse with a different payload, illegal transitions, payment gate, cancellation rules, and role enforcement.”
+
+**Outcome:** Day 2 scope complete; 22/22 tests pass; order endpoints verified against real PostgreSQL and Redis.
+
+---
+
+_Future entries will be appended on Days 3–6._
