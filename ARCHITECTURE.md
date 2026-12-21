@@ -1,6 +1,6 @@
 # Architecture — Tomato Dispatch
 
-This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–2)** and what is **planned for Days 3–6**.
+This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–3)** and what is **planned for Days 4–6**.
 
 ---
 
@@ -60,7 +60,7 @@ This document describes the system design, data model, concurrency strategy, and
 | `common` | Error envelope, exception handler, validation mapping | ✅ Implemented |
 | `config` | Security, CORS, OpenAPI, properties, demo/admin seeding | ✅ Implemented |
 | `orders` | Order creation, idempotency, state machine, status updates | ✅ Implemented (Day 2) |
-| `riders` | Rider profile, capacity, location ingest, offers list | Planned Day 3 |
+| `riders` | Rider profile, capacity, location ingest, offline sweep, offers list | ✅ Implemented (Day 3) |
 | `dispatch` | Queue consumer, nearest-rider search, offers with TTL, accept | Planned Day 4 |
 | `tracking` | SSE subscriptions, ETA computation, event fan-out | Planned Day 5 |
 | `payments` | HMAC webhook verification, idempotent event processing | Planned Day 5 |
@@ -261,13 +261,15 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 8. Location writes at scale (planned Day 3)
+## 8. Location writes at scale (implemented Day 3)
 
 - Every rider ping (one per 5 seconds) performs only:
   - `GEOADD riders:geo <lng> <lat> <riderId>` — O(log N);
-  - `HSET rider:last_seen <riderId> <epochMs>` — O(1).
+  - `HSET rider:last_seen <riderId> <epochMs>` — O(1);
+  - `ZADD riders:online <epochMs> <riderId>` — O(log N).
 - No PostgreSQL write on the ping path.
-- A lightweight scheduled sweep marks riders offline when `now - last_seen > 60s` and removes them from the available set.
+- `findNearest` runs `GEOSEARCH` ascending and batch-reads `last_seen` via `HMGET`, filtering out riders silent for `>= 60s` even before the background sweep runs.
+- `RiderOfflineSweeper` runs on a configurable delay (`RIDER_SWEEP_INTERVAL`, default 10s), queries only expired riders with `ZRANGEBYSCORE riders:online -inf cutoffMs`, and removes each candidate using an atomic Lua script that re-checks `ZSCORE <= cutoffMs` so a ping arriving mid-sweep is never deleted.
 - At 1,000 riders, pings are ~200 writes/sec — easily handled by a single Redis instance.
 - If the city grows, shard `riders:geo` by city/geohash cell; the API stays the same.
 
@@ -346,7 +348,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 |---|---|---|
 | 1 | Auth, roles, validation, error envelope, docs, Docker, tests | 10/10 integration tests pass; `/docs` and `/actuator/health` work against real Postgres + Redis |
 | 2 | Orders, state machine, idempotency | ✅ 12 order tests pass; duplicate `Idempotency-Key` returns same order; illegal transitions and unpaid accept rejected |
-| 3 | Location ingest, offline detection, offers list | Nearest query works; silent rider goes offline after 60s |
+| 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | Race test: 100 riders / 300 orders, zero double assignment; late accept returns 409 |
 | 5 | SSE tracking + ETA, payments webhook | Live events arrive; forged and replayed webhooks rejected |
 | 6 | AI support, eval hooks, simulator, deploy | Live URL passes smoke test; README + ARCHITECTURE complete |

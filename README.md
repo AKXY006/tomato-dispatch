@@ -21,6 +21,7 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - [API documentation](#api-documentation)
 - [Auth flow](#auth-flow)
 - [Orders API](#orders-api)
+- [Riders API](#riders-api)
 - [Error format](#error-format)
 - [Required contract status](#required-contract-status)
 - [Tests](#tests)
@@ -57,7 +58,16 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - Acceptance is gated on successful payment (`409 PAYMENT_REQUIRED` until paid).
 - Append-only `order_status_events` audit trail.
 
-**Next days:** rider locations, dispatch worker, live tracking, payments, AI support, eval hooks. See [Roadmap](#roadmap).
+**Day 3 — riders, location store, offline detection, offers (done):**
+
+- `POST /api/riders/{id}/location` writes pings directly to Redis (`GEOADD riders:geo`, `HSET rider:last_seen`, `ZADD riders:online`) with **no PostgreSQL writes** on the hot path.
+- Silent-rider detection: riders silent for 60 seconds (`RIDER_OFFLINE_THRESHOLD`) are excluded from nearest-rider queries immediately and evicted by a background sweeper (`RiderOfflineSweeper`) using `ZRANGEBYSCORE` + an atomic Lua script.
+- `GET /api/riders/{id}/offers` returns pending, non-expired offers in the exact contract format `{"offers": [{"offer_id", "order_id"}]}`.
+- `GET /api/riders/{id}` returns capacity, active order count, online status, and last known location.
+- `GET /api/riders/nearby` (admin-only) queries nearest online (and optionally available) riders via Redis `GEOSEARCH`.
+- Automatic `RiderProfile` creation when a `RIDER` registers or is seeded.
+
+**Next days:** dispatch worker, live tracking, payments, AI support, eval hooks. See [Roadmap](#roadmap).
 
 ---
 
@@ -170,6 +180,11 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `DEMO_PASSWORD` | Password for demo accounts | `Password123!` |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Bootstrap admin | _empty_ |
 | `REQUIRE_PAYMENT_BEFORE_ACCEPT` | Block `PLACED -> ACCEPTED` until paid | `true` |
+| `RIDER_OFFLINE_THRESHOLD` | Silence window before a rider goes offline | `PT60S` |
+| `RIDER_CAPACITY` | Default max concurrent orders per rider | `3` |
+| `RIDER_SWEEP_INTERVAL` | Background offline-sweep delay | `PT10S` |
+| `RIDER_LOCATION_STORE` | `redis` (prod/local) or `memory` (tests) | `redis` |
+| `RIDER_SWEEP_ENABLED` | Enable scheduled offline sweeper | `true` |
 | `EVAL_ENABLED` | Enable evaluation hooks | `false` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins or `*` | `*` |
 
@@ -356,6 +371,40 @@ Transitions are serialized with a `SELECT ... FOR UPDATE` row lock so concurrent
 
 ---
 
+## Riders API
+
+All rider endpoints require `Authorization: Bearer <token>`.
+
+### Ingest location ping
+
+Allowed for the rider themselves (`actor.id == id`) or an admin. Performs no PostgreSQL writes.
+
+```bash
+curl -X POST http://localhost:8080/api/riders/<riderId>/location \
+  -H "Authorization: Bearer <riderToken>" \
+  -H "Content-Type: application/json" \
+  -d '{"lat": 12.9716, "lng": 77.5946}'
+```
+
+### List active offers
+
+Allowed for the rider themselves or an admin. Returns only `PENDING`, non-expired offers:
+
+```json
+{
+  "offers": [
+    { "offer_id": "...", "order_id": "..." }
+  ]
+}
+```
+
+### Rider status & nearby query
+
+- `GET /api/riders/{id}` (rider themselves or admin): capacity, `activeOrders`, `online`, `lat`, `lng`, `lastSeenAt`.
+- `GET /api/riders/nearby?lat=12.9716&lng=77.5946&radiusKm=5&limit=10&onlyAvailable=false` (`ADMIN` only): nearest online riders via Redis `GEOSEARCH`, filtering out riders silent for 60s+.
+
+---
+
 ## Error format
 
 Every error uses the same JSON envelope:
@@ -394,17 +443,17 @@ The security entry point and access-denied handler use the same envelope, so cli
 |---|---|
 | `POST /api/orders` (with `Idempotency-Key`) | ✅ Day 2 |
 | `POST /api/orders/:id/status` | ✅ Day 2 |
-| `POST /api/riders/:id/location` | Day 3 |
+| `POST /api/riders/:id/location` | ✅ Day 3 |
 | `POST /api/riders/:id/offers/:offerId/accept` | Day 4 |
 | `GET /api/orders/:id` | ✅ Day 2 |
 | `GET /api/orders/:id/track` (SSE) | Day 5 |
 | `GET /docs` | ✅ Day 1 |
 | `POST /api/eval/actors` (flag-gated) | Day 6 |
-| `GET /api/riders/:id/offers` | Day 3 |
+| `GET /api/riders/:id/offers` | ✅ Day 3 |
 | `POST /api/payments/webhook` (HMAC) | Day 5 |
 | `POST /api/support/ask` | Day 6 |
 
-Implemented today: `POST /api/orders`, `GET /api/orders/{id}`, `POST /api/orders/{id}/status`, plus the Day 1 auth endpoints.
+Implemented so far: Day 1 auth/docs/errors, Day 2 orders/state machine/idempotency, and Day 3 rider locations/offline sweep/offers lookup.
 
 ---
 
@@ -414,10 +463,11 @@ Implemented today: `POST /api/orders`, `GET /api/orders/{id}`, `POST /api/orders
 mvn test
 ```
 
-- **22 integration tests**, all passing (10 auth + 12 orders).
-- Uses H2 in PostgreSQL mode; PostgreSQL and Redis are **not** required for tests.
+- **33 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis location-store unit tests).
+- Uses H2 in PostgreSQL mode and `InMemoryLocationStore` (`app.riders.location-store=memory`); PostgreSQL and Redis are **not** required for tests.
 - Auth coverage: registration, duplicate email, validation envelope, malformed JSON, role restrictions, login, `/me`, missing token, unknown path, root redirect.
 - Order coverage: server-calculated totals, idempotent replay with no duplicate row, key reuse with a different payload, missing key, invalid payloads/coordinates, access control, illegal transitions, payment gate, amount mismatch, full lifecycle, cancellation rules, role enforcement.
+- Rider coverage: automatic `RiderProfile` creation, location ping & online status, coordinate validation, RBAC, nearest-rider sorting & capacity filtering, 60s silence boundary & sweep eviction, exact `GET /api/riders/:id/offers` contract, and mocked Redis `GEOADD`/`GEOSEARCH`/Lua sweep argument verification.
 
 ---
 
@@ -431,6 +481,8 @@ src/main/java/com/tomato/dispatch/
 ├── config/          # security, OpenAPI, properties, seeding
 ├── domain/          # User, Role, Order, OrderItem, OrderStatus, PaymentStatus
 ├── orders/          # order creation, idempotency, state machine
+│   └── dto/
+├── riders/          # location store (Redis GEO + ZSET + Lua sweep), offline sweeper, offers lookup
 │   └── dto/
 ├── repository/      # Spring Data repositories
 ├── security/        # JWT service, filter, entry point, access denied handler
@@ -484,8 +536,8 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 |---|---|---|
 | 1 | Skeleton, auth/roles, validation, error envelope, Swagger, Docker, tests | ✅ Done |
 | 2 | Orders, state machine, idempotent creation | ✅ Done |
-| 3 | Rider profiles, Redis GEO location ingest, offline detection, offers API | ⏳ Next |
-| 4 | Dispatch worker, 30s offers, atomic accept, capacity, race tests | ⏳ Planned |
+| 3 | Rider profiles, Redis GEO location ingest, offline detection, offers API | ✅ Done |
+| 4 | Dispatch worker, 30s offers, atomic accept, capacity, race tests | ⏳ Next |
 | 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ⏳ Planned |
 | 6 | AI support with tool calls, eval hooks, simulator, deployment, docs | ⏳ Planned |
 

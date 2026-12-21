@@ -59,4 +59,18 @@ This project is built with AI assistance as a pair-programming tool. This log re
 
 ---
 
-_Future entries will be appended on Days 3–6._
+### 2026-12-22 — Day 3: riders, location store, offline detection
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Location store | Drafted `LocationStore`, `RedisLocationStore` (`riders:geo`, `rider:last_seen`, `riders:online` ZSET, atomic Lua sweep), `InMemoryLocationStore`, `GeoDistance` | Verified `(lng, lat)` argument order for Redis GEO and stale-check-on-read + race-safe Lua eviction |
+| Offline sweeper | Drafted `RiderOfflineSweeper` and `SchedulingConfig` with injectable `Clock` | Verified configurable threshold (`PT60S`) and sweep interval (`PT10S`) |
+| Rider profiles & API | Drafted `RiderService`, `RiderController` (`POST /api/riders/{id}/location`, `GET /api/riders/{id}/offers`, `GET /api/riders/{id}`, `GET /api/riders/nearby`), DTOs, and profile creation in `AuthService` / `DataSeeder` | Verified zero Postgres writes on ping path, RBAC, and exact `{"offers": [{"offer_id", "order_id"}]}` contract |
+| Tests | Drafted 8 `RiderFlowTest` integration tests and 3 `RedisLocationStoreTest` unit tests | Ran `mvn test` — 33/33 passing (fixed `GeoArgs` → `GeoSearchCommandArgs` compile error and `JsonPath` map assertion) |
+| Docs | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log | Checked contract status and test counts |
+
+**Outcome:** Day 3 scope complete; 33/33 tests pass.
+
+---
+
+_Future entries will be appended on Days 4–6._
