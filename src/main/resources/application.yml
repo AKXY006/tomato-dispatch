@@ -67,6 +67,12 @@ app:
     password: ${DEMO_PASSWORD:Password123!}
   orders:
     require-payment-before-accept: ${REQUIRE_PAYMENT_BEFORE_ACCEPT:true}
+  riders:
+    offline-threshold: ${RIDER_OFFLINE_THRESHOLD:PT60S}
+    capacity: ${RIDER_CAPACITY:3}
+    sweep-interval: ${RIDER_SWEEP_INTERVAL:PT10S}
+    location-store: ${RIDER_LOCATION_STORE:redis}
+    sweep-enabled: ${RIDER_SWEEP_ENABLED:true}
 
 logging:
   level:
