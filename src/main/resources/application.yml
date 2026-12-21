@@ -73,6 +73,24 @@ app:
     sweep-interval: ${RIDER_SWEEP_INTERVAL:PT10S}
     location-store: ${RIDER_LOCATION_STORE:redis}
     sweep-enabled: ${RIDER_SWEEP_ENABLED:true}
+  dispatch:
+    offer-ttl: ${DISPATCH_OFFER_TTL:PT30S}
+    radius-km: ${DISPATCH_RADIUS_KM:5.0}
+    default-lat: ${DISPATCH_DEFAULT_LAT:12.9716}
+    default-lng: ${DISPATCH_DEFAULT_LNG:77.5946}
+    queue-type: ${DISPATCH_QUEUE_TYPE:redis}
+    worker-enabled: ${DISPATCH_WORKER_ENABLED:true}
+    expiry-sweep-interval: ${DISPATCH_EXPIRY_SWEEP_INTERVAL:PT2S}
+    max-candidates: ${DISPATCH_MAX_CANDIDATES:20}
+    worker-threads: ${DISPATCH_WORKER_THREADS:4}
+  tracking:
+    average-speed-kmh: ${TRACKING_AVERAGE_SPEED_KMH:25.0}
+    handover-buffer-seconds: ${TRACKING_HANDOVER_BUFFER_SECONDS:120}
+    sse-timeout: ${TRACKING_SSE_TIMEOUT:PT30M}
+    heartbeat-interval: ${TRACKING_HEARTBEAT_INTERVAL:PT15S}
+  payments:
+    webhook-secret: ${PAYMENT_WEBHOOK_SECRET:dev-only-webhook-secret-change-me}
+    replay-window: ${PAYMENT_WEBHOOK_REPLAY_WINDOW:PT300S}
 
 logging:
   level:

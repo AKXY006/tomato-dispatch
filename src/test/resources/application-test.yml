@@ -31,3 +31,20 @@ app:
     capacity: 3
     location-store: memory
     sweep-enabled: false
+  dispatch:
+    offer-ttl: PT30S
+    radius-km: 5.0
+    default-lat: 12.9716
+    default-lng: 77.5946
+    queue-type: memory
+    worker-enabled: false
+    max-candidates: 20
+    worker-threads: 4
+  tracking:
+    average-speed-kmh: 25.0
+    handover-buffer-seconds: 120
+    sse-timeout: PT5M
+    heartbeat-interval: PT60S
+  payments:
+    webhook-secret: whsec_aiopen_r2_test
+    replay-window: PT300S

@@ -5,7 +5,29 @@ import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "app")
-public record AppProperties(Jwt jwt, Eval eval, Admin admin, Cors cors, Demo demo, Orders orders, Riders riders) {
+public record AppProperties(
+        Jwt jwt,
+        Eval eval,
+        Admin admin,
+        Cors cors,
+        Demo demo,
+        Orders orders,
+        Riders riders,
+        Dispatch dispatch,
+        Tracking tracking,
+        Payments payments) {
+
+    public AppProperties {
+        if (dispatch == null) {
+            dispatch = new Dispatch(null, 0, 0, 0, null, null, null, 0, 0);
+        }
+        if (tracking == null) {
+            tracking = new Tracking(0, 0, null, null);
+        }
+        if (payments == null) {
+            payments = new Payments(null, null);
+        }
+    }
 
     public record Jwt(String secret, Duration ttl) {
     }
@@ -47,6 +69,77 @@ public record AppProperties(Jwt jwt, Eval eval, Admin admin, Cors cors, Demo dem
             }
             if (sweepEnabled == null) {
                 sweepEnabled = Boolean.TRUE;
+            }
+        }
+    }
+
+    public record Dispatch(
+            Duration offerTtl,
+            double radiusKm,
+            double defaultLat,
+            double defaultLng,
+            String queueType,
+            Boolean workerEnabled,
+            Duration expirySweepInterval,
+            int maxCandidates,
+            int workerThreads) {
+
+        public Dispatch {
+            if (offerTtl == null) {
+                offerTtl = Duration.ofSeconds(30);
+            }
+            if (radiusKm <= 0.0) {
+                radiusKm = 5.0;
+            }
+            if (defaultLat == 0.0 && defaultLng == 0.0) {
+                defaultLat = 12.9716;
+                defaultLng = 77.5946;
+            }
+            if (queueType == null || queueType.isBlank()) {
+                queueType = "redis";
+            }
+            if (workerEnabled == null) {
+                workerEnabled = Boolean.TRUE;
+            }
+            if (expirySweepInterval == null) {
+                expirySweepInterval = Duration.ofSeconds(2);
+            }
+            if (maxCandidates <= 0) {
+                maxCandidates = 20;
+            }
+            if (workerThreads <= 0) {
+                workerThreads = 4;
+            }
+        }
+    }
+
+    public record Tracking(
+            double averageSpeedKmh,
+            long handoverBufferSeconds,
+            Duration sseTimeout,
+            Duration heartbeatInterval) {
+
+        public Tracking {
+            if (averageSpeedKmh <= 0.0) {
+                averageSpeedKmh = 25.0;
+            }
+            if (handoverBufferSeconds < 0L) {
+                handoverBufferSeconds = 120L;
+            }
+            if (sseTimeout == null) {
+                sseTimeout = Duration.ofMinutes(30);
+            }
+            if (heartbeatInterval == null) {
+                heartbeatInterval = Duration.ofSeconds(15);
+            }
+        }
+    }
+
+    public record Payments(String webhookSecret, Duration replayWindow) {
+
+        public Payments {
+            if (replayWindow == null) {
+                replayWindow = Duration.ofSeconds(300);
             }
         }
     }
