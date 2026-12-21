@@ -1,0 +1,301 @@
+package com.tomato.dispatch.dispatch;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.UUID;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import com.jayway.jsonpath.JsonPath;
+import com.tomato.dispatch.domain.Assignment;
+import com.tomato.dispatch.domain.Offer;
+import com.tomato.dispatch.domain.OfferStatus;
+import com.tomato.dispatch.domain.Order;
+import com.tomato.dispatch.domain.RiderProfile;
+import com.tomato.dispatch.orders.OrderService;
+import com.tomato.dispatch.repository.AssignmentRepository;
+import com.tomato.dispatch.repository.OfferRepository;
+import com.tomato.dispatch.repository.OrderRepository;
+import com.tomato.dispatch.repository.RiderProfileRepository;
+import com.tomato.dispatch.riders.InMemoryLocationStore;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+class DispatchFlowTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private OrderService orderService;
+
+    @Autowired
+    private DispatchService dispatchService;
+
+    @Autowired
+    private InMemoryDispatchQueue dispatchQueue;
+
+    @Autowired
+    private InMemoryLocationStore locationStore;
+
+    @Autowired
+    private OrderRepository orderRepository;
+
+    @Autowired
+    private OfferRepository offerRepository;
+
+    @Autowired
+    private AssignmentRepository assignmentRepository;
+
+    @Autowired
+    private RiderProfileRepository riderProfileRepository;
+
+    record Actor(UUID id, String token) {
+    }
+
+    @BeforeEach
+    void resetState() {
+        locationStore.clear();
+        dispatchQueue.clear();
+    }
+
+    @Test
+    void readyOrderEnqueuesAfterCommitAndWorkerOffersNearestAvailableRider() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+        Actor offlineRider = register("RIDER");
+        Actor fullRider = register("RIDER");
+        Actor nearestRider = register("RIDER");
+        Actor fartherRider = register("RIDER");
+
+        Instant now = Instant.now();
+        // Offline (silent for 61s) — closest physically, must be skipped
+        locationStore.updateLocation(offlineRider.id(), 12.9716, 77.5946, now.minusSeconds(61));
+        // Full capacity — very close, must be skipped
+        RiderProfile fullProfile = riderProfileRepository.findByUserId(fullRider.id()).orElseThrow();
+        fullProfile.setActiveOrders(fullProfile.getCapacity());
+        riderProfileRepository.save(fullProfile);
+        locationStore.updateLocation(fullRider.id(), 12.9717, 77.5947, now);
+        // Nearest eligible rider
+        locationStore.updateLocation(nearestRider.id(), 12.9720, 77.5950, now);
+        // Farther eligible rider
+        locationStore.updateLocation(fartherRider.id(), 12.9800, 77.6000, now);
+
+        UUID orderId = createPaidReadyOrder(customer, restaurant, "disp-ready-1");
+
+        // HTTP request NEVER creates offers synchronously — only enqueues a job
+        assertTrue(offerRepository.findOfferedRiderIdsByOrderId(orderId).isEmpty());
+        assertEquals(1, dispatchQueue.size());
+
+        DispatchMessage message = dispatchQueue.poll(1).getFirst();
+        assertEquals(orderId, message.orderId());
+        Offer offer = dispatchService.tryDispatch(message.orderId()).orElseThrow();
+        assertEquals(nearestRider.id(), offer.getRiderId());
+        assertEquals(OfferStatus.PENDING, offer.getStatus());
+
+        mockMvc.perform(get("/api/riders/" + nearestRider.id() + "/offers")
+                        .header("Authorization", "Bearer " + nearestRider.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.offers[0].offer_id").value(offer.getId().toString()))
+                .andExpect(jsonPath("$.offers[0].order_id").value(orderId.toString()));
+    }
+
+    @Test
+    void acceptOfferAssignsAtomicallyAndDeliveredReleasesCapacity() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+        Actor rider = register("RIDER");
+        Actor otherRider = register("RIDER");
+        locationStore.updateLocation(rider.id(), 12.9716, 77.5946, Instant.now());
+
+        UUID orderId = createPaidReadyOrder(customer, restaurant, "disp-accept-1");
+        Offer offer = dispatchService.tryDispatch(orderId).orElseThrow();
+
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + offer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + rider.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.offerId").value(offer.getId().toString()))
+                .andExpect(jsonPath("$.orderId").value(orderId.toString()))
+                .andExpect(jsonPath("$.riderId").value(rider.id().toString()))
+                .andExpect(jsonPath("$.status").value("ACCEPTED"))
+                .andExpect(jsonPath("$.acceptedAt").isNotEmpty());
+
+        Order assignedOrder = orderRepository.findById(orderId).orElseThrow();
+        assertEquals(rider.id(), assignedOrder.getRiderId());
+        Assignment assignment = assignmentRepository.findByOrderIdAndActiveTrue(orderId).orElseThrow();
+        assertEquals(rider.id(), assignment.getRiderId());
+        assertEquals(1, riderProfileRepository.findByUserId(rider.id()).orElseThrow().getActiveOrders());
+
+        // Assigned rider cannot accept twice
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + offer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + rider.token()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("OFFER_ALREADY_ACCEPTED"));
+
+        // Another rider cannot pick up an assigned order
+        assertEquals(403, changeStatus(otherRider.token(), orderId.toString(), "PICKED_UP").getResponse().getStatus());
+
+        // Assigned rider picks up and delivers — capacity is released
+        assertEquals(200, changeStatus(rider.token(), orderId.toString(), "PICKED_UP").getResponse().getStatus());
+        assertEquals(200, changeStatus(rider.token(), orderId.toString(), "DELIVERED").getResponse().getStatus());
+
+        assertTrue(assignmentRepository.findByOrderIdAndActiveTrue(orderId).isEmpty());
+        assertEquals(0, riderProfileRepository.findByUserId(rider.id()).orElseThrow().getActiveOrders());
+    }
+
+    @Test
+    void lateAcceptAfterTimeoutReturnsOfferExpiredAndRequeuesNextRider() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+        Actor firstRider = register("RIDER");
+        Actor secondRider = register("RIDER");
+
+        Instant now = Instant.now();
+        locationStore.updateLocation(firstRider.id(), 12.9717, 77.5947, now);
+        locationStore.updateLocation(secondRider.id(), 12.9750, 77.5970, now);
+
+        UUID orderId = createPaidReadyOrder(customer, restaurant, "disp-expire-1");
+        dispatchQueue.clear();
+
+        Offer firstOffer = dispatchService.tryDispatch(orderId).orElseThrow();
+        assertEquals(firstRider.id(), firstOffer.getRiderId());
+
+        // Simulate offer TTL having elapsed (30s passed)
+        firstOffer.setExpiresAt(Instant.now().minusSeconds(1));
+        offerRepository.saveAndFlush(firstOffer);
+
+        mockMvc.perform(post("/api/riders/" + firstRider.id() + "/offers/" + firstOffer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + firstRider.token()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("OFFER_EXPIRED"));
+
+        assertTrue(orderRepository.findById(orderId).orElseThrow().getRiderId() == null);
+        assertEquals(0, riderProfileRepository.findByUserId(firstRider.id()).orElseThrow().getActiveOrders());
+
+        // Sweep expires the timed-out offer and re-queues the order
+        int expired = dispatchService.expireAndRequeueOverdueOffers(Instant.now());
+        assertEquals(1, expired);
+        assertEquals(OfferStatus.EXPIRED, offerRepository.findById(firstOffer.getId()).orElseThrow().getStatus());
+        assertEquals(1, dispatchQueue.size());
+
+        // Next dispatch skips firstRider and offers to secondRider
+        Offer secondOffer = dispatchService.tryDispatch(orderId).orElseThrow();
+        assertEquals(secondRider.id(), secondOffer.getRiderId());
+        assertNotEquals(firstOffer.getId(), secondOffer.getId());
+    }
+
+    @Test
+    void acceptEnforcesAccessControlAndNotFound() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+        Actor rider = register("RIDER");
+        Actor otherRider = register("RIDER");
+        locationStore.updateLocation(rider.id(), 12.9716, 77.5946, Instant.now());
+
+        UUID orderId = createPaidReadyOrder(customer, restaurant, "disp-rbac-1");
+        Offer offer = dispatchService.tryDispatch(orderId).orElseThrow();
+
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + offer.getId() + "/accept"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + offer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + otherRider.token()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+
+        mockMvc.perform(post("/api/riders/" + otherRider.id() + "/offers/" + offer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + otherRider.token()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + UUID.randomUUID() + "/accept")
+                        .header("Authorization", "Bearer " + rider.token()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("OFFER_NOT_FOUND"));
+    }
+
+    @Test
+    void cancelledOrderDoesNotEnqueueDispatch() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+
+        String orderId = createOrder(customer, restaurant, "disp-cancel-1");
+        assertEquals(200, changeStatus(customer.token(), orderId, "CANCELLED").getResponse().getStatus());
+        assertEquals(0, dispatchQueue.size());
+        assertNotNull(orderRepository.findById(UUID.fromString(orderId)).orElseThrow().getCancelledAt());
+    }
+
+    private UUID createPaidReadyOrder(Actor customer, Actor restaurant, String key) throws Exception {
+        String id = createOrder(customer, restaurant, key);
+        UUID orderId = UUID.fromString(id);
+        assertTrue(orderService.markPaymentSucceeded(orderId, new BigDecimal("598.00")));
+        assertEquals(200, changeStatus(restaurant.token(), id, "ACCEPTED").getResponse().getStatus());
+        assertEquals(200, changeStatus(restaurant.token(), id, "READY").getResponse().getStatus());
+        return orderId;
+    }
+
+    private String createOrder(Actor customer, Actor restaurant, String key) throws Exception {
+        MvcResult result = mockMvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + customer.token())
+                        .header("Idempotency-Key", key)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "restaurantId": "%s",
+                                  "items": [
+                                    {"name": "Margherita Pizza", "quantity": 2, "unitPrice": 249.50},
+                                    {"name": "Garlic Bread", "quantity": 1, "unitPrice": 99.00}
+                                  ],
+                                  "dropoffLat": 12.9716,
+                                  "dropoffLng": 77.5946
+                                }
+                                """.formatted(restaurant.id())))
+                .andExpect(status().isCreated())
+                .andReturn();
+        return JsonPath.read(result.getResponse().getContentAsString(), "$.id");
+    }
+
+    private MvcResult changeStatus(String token, String orderId, String targetStatus) throws Exception {
+        return mockMvc.perform(post("/api/orders/" + orderId + "/status")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"status":"%s"}
+                                """.formatted(targetStatus)))
+                .andReturn();
+    }
+
+    private Actor register(String role) throws Exception {
+        String email = "disp-test-" + UUID.randomUUID() + "@tomato.test";
+        MvcResult result = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email":"%s","password":"Password123!","fullName":"Test %s","phone":"9876543210","role":"%s"}
+                                """.formatted(email, role, role)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String body = result.getResponse().getContentAsString();
+        return new Actor(
+                UUID.fromString(JsonPath.read(body, "$.user.id")),
+                JsonPath.read(body, "$.accessToken"));
+    }
+}
