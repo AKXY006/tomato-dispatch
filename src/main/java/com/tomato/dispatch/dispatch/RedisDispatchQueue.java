@@ -98,11 +98,19 @@ public class RedisDispatchQueue implements DispatchQueue {
     }
 
     private boolean isMissingGroup(Throwable ex) {
+        return hasMessage(ex, "NOGROUP", "no such key");
+    }
+
+    private boolean hasMessage(Throwable ex, String... needles) {
         Throwable current = ex;
         while (current != null) {
             String message = current.getMessage();
-            if (message != null && (message.contains("NOGROUP") || message.contains("no such key"))) {
-                return true;
+            if (message != null) {
+                for (String needle : needles) {
+                    if (message.contains(needle)) {
+                        return true;
+                    }
+                }
             }
             current = current.getCause();
         }
@@ -127,12 +135,13 @@ public class RedisDispatchQueue implements DispatchQueue {
                 groupInitialized.set(true);
                 return true;
             } catch (RuntimeException ex) {
-                String message = ex.getMessage() == null ? "" : ex.getMessage();
-                if (message.contains("BUSYGROUP")) {
+                // Spring Data Redis wraps Redis error replies in a generic
+                // "Error in execution" exception, so inspect the whole cause chain.
+                if (hasMessage(ex, "BUSYGROUP")) {
                     groupInitialized.set(true);
                     return true;
                 }
-                if (message.contains("requires the key to exist") || message.contains("no such key")) {
+                if (hasMessage(ex, "requires the key to exist", "no such key")) {
                     return false;
                 }
                 throw ex;

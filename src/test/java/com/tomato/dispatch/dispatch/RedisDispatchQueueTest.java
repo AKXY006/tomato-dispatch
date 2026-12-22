@@ -65,4 +65,33 @@ class RedisDispatchQueueTest {
                 any(ReadOffset.class),
                 eq(RedisDispatchQueue.CONSUMER_GROUP));
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pollReusesExistingConsumerGroupWhenBusyGroupIsWrappedInCause() {
+        when(streamOps.createGroup(
+                eq(RedisDispatchQueue.STREAM_KEY),
+                any(ReadOffset.class),
+                eq(RedisDispatchQueue.CONSUMER_GROUP)))
+                .thenThrow(new RuntimeException(
+                        "Error in execution",
+                        new RuntimeException("BUSYGROUP Consumer Group name already exists")));
+        when(streamOps.read(
+                any(Consumer.class),
+                any(StreamReadOptions.class),
+                any(StreamOffset.class)))
+                .thenReturn(List.of());
+
+        assertTrue(queue.poll(10).isEmpty());
+
+        verify(streamOps, times(1)).read(
+                any(Consumer.class),
+                any(StreamReadOptions.class),
+                any(StreamOffset.class));
+        assertTrue(queue.poll(10).isEmpty());
+        verify(streamOps, times(1)).createGroup(
+                eq(RedisDispatchQueue.STREAM_KEY),
+                any(ReadOffset.class),
+                eq(RedisDispatchQueue.CONSUMER_GROUP));
+    }
 }
