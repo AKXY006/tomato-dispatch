@@ -4,7 +4,7 @@ Backend for a food-delivery marketplace that handles **50,000 orders per day in 
 
 Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, modular monolith.
 
-> **Status:** All 6 days implemented — **59/59 automated tests passing** (including the 100 riders / 300 orders concurrency test, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders end-to-end simulation.
+> **Status:** All 6 days implemented — **60/60 automated tests passing** (including the 100 riders / 300 orders concurrency test, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders end-to-end simulation.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
 
 ---
@@ -599,7 +599,7 @@ All required endpoints and automated test hooks are implemented.
 mvn test
 ```
 
-- **59 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 1 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook).
+- **60 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook).
 - Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, and `InMemoryDispatchQueue`; PostgreSQL and Redis are **not** required for tests.
 - Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
 - Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.

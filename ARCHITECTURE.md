@@ -368,4 +368,4 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
 | 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
-| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass (59/59 total); `scripts/simulate.py` verified 200 orders / 100 moving riders (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
+| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass (59/60 total); `scripts/simulate.py` verified 200 orders / 100 moving riders (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
