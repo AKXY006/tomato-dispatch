@@ -6,6 +6,7 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 
 > **Status:** All 6 days implemented — **60/60 automated tests passing** (including the 100 riders / 300 orders concurrency test, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders end-to-end simulation.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
+> **Live demo (temporary tunnel):** https://space-activities-mats-volleyball.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
 
 ---
 
@@ -657,6 +658,12 @@ AI_USAGE.md
 
 ## Deployment and uptime
 
+**Current live link (temporary):** https://space-activities-mats-volleyball.trycloudflare.com
+- `GET /docs` → Swagger UI
+- `GET /actuator/health` → `UP`
+
+This link is a Cloudflare Quick Tunnel to the Dockerized app running on the development machine, verified from outside the local network (`/docs` 200, `/actuator/health` UP, 16 OpenAPI paths including every required endpoint). Because a Quick Tunnel depends on the local machine staying online, the durable submission deployment target is **Render**:
+
 Planned target: **Render** (Docker web service) + managed PostgreSQL + managed Redis, all on free tiers. A `render.yaml` blueprint is included for the web service; create the databases/Redis separately and paste their credentials when prompted.
 
 The submission requires the live link to keep working until **31 January**:
@@ -664,9 +671,7 @@ The submission requires the live link to keep working until **31 January**:
 1. Deploy the Docker image to Render.
 2. Set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `DEMO_SEED`, and (for evaluation) `EVAL_ENABLED=true`.
 3. Point an uptime monitor (UptimeRobot / cron-job.org) at `/actuator/health` every 10 minutes so the free instance does not sleep for long.
-4. Verify `/docs` and `/actuator/health` in an incognito window.
-
-The live URL will be added at the top of this README on deployment day.
+4. Verify `/docs` and `/actuator/health` in an incognito window and replace the temporary URL above with the Render URL.
 
 ---
 
