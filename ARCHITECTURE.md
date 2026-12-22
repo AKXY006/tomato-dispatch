@@ -1,6 +1,6 @@
 # Architecture — Tomato Dispatch
 
-This document describes the system design, data model, concurrency strategy, and trade-offs. It also states clearly what is **implemented now (Days 1–5)** and what is **planned for Day 6**.
+This document describes the system design, data model, concurrency strategy, and trade-offs. **All 6 days are implemented** and verified by 58 automated tests.
 
 ---
 
@@ -64,8 +64,8 @@ This document describes the system design, data model, concurrency strategy, and
 | `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept | ✅ Implemented (Day 4) |
 | `tracking` | SSE subscriptions, ETA computation, event fan-out | ✅ Implemented (Day 5) |
 | `payments` | HMAC webhook verification, idempotent event processing | ✅ Implemented (Day 5) |
-| `support` | Grounded AI answers via tool calls, delay classification | Planned Day 6 |
-| `eval` | Flag-gated actor factory for automated tests | Planned Day 6 |
+| `support` | Grounded AI answers via tool calls, delay classification | ✅ Implemented (Day 6) |
+| `eval` | Flag-gated actor factory for automated tests | ✅ Implemented (Day 6) |
 
 ---
 
@@ -148,48 +148,59 @@ Constraints/indexes: `uk_orders_customer_idempotency (customer_id, idempotency_k
 
 `id` (UUID PK), `order_id` (indexed), `from_status` (nullable for the initial `PLACED` event), `to_status`, `actor_id`, `created_at`.
 
-### Planned (Days 3–6)
+### Implemented (Days 3–6)
+
+**`rider_profiles`**
+
+`id` (UUID PK), `user_id` (UUID, unique), `capacity`, `active_orders`, `created_at`, `updated_at`.
+Constraint `uk_rider_profiles_user`. Capacity is reserved and released with conditional updates (`... where active_orders < capacity`), so concurrent accepts cannot exceed capacity.
 
 **`offers`**
 
 | Column | Notes |
 |---|---|
 | `id` | UUID PK |
-| `order_id`, `rider_id` | FKs |
+| `order_id`, `rider_id` | Rider offered this order |
 | `status` | `PENDING`, `ACCEPTED`, `EXPIRED`, `DECLINED`, `CANCELLED` |
 | `expires_at` | `created_at + 30 seconds` |
-| `created_at` | UTC |
+| `created_at`, `responded_at` | UTC |
+| `pending_order_id` | Equals `order_id` only while `status = PENDING`, `null` otherwise |
 
-Index on `(order_id, status)` and `(rider_id, status)`.
+Unique constraint `uk_offers_pending_order (pending_order_id)` guarantees **at most one pending offer per order** on both PostgreSQL and H2 (a standard unique constraint on a nullable column, equivalent to a partial index). Indexes on `(rider_id, status)`, `order_id`, and `(status, expires_at)`.
 
-**`assignments`** (one active assignment per order)
+**`assignments`**
 
 | Column | Notes |
 |---|---|
-| `order_id` | FK, **unique where `active = true`** |
-| `rider_id` | FK |
+| `id` | UUID PK |
+| `order_id`, `rider_id`, `offer_id` | Assigned rider and the offer that won |
 | `active` | boolean |
-| `accepted_at` | UTC |
+| `active_order_id` | Equals `order_id` only while `active = true`, `null` once released |
+| `accepted_at`, `released_at` | UTC |
 
-PostgreSQL partial unique index:
+Unique constraint `uk_assignments_active_order (active_order_id)` is the database-level **at-most-one-active-assignment-per-order** backstop. Indexes on `order_id` and `(rider_id, active)`.
 
-```sql
-CREATE UNIQUE INDEX uq_active_assignment_per_order
-    ON assignments (order_id) WHERE active = true;
-```
+**`payments`**
 
-**`payments`** and **`webhook_events`**
+`id` (UUID PK), `order_id` (indexed), `amount numeric(12,2)`, `status`, `provider_event_id` (unique), `created_at`.
 
-- `payments`: `id`, `order_id`, `amount`, `status`, `provider_event_id`.
-- `webhook_events`: `event_id` **unique** — makes webhook handling idempotent under retries.
+**`webhook_events`**
 
-**`tracking_events`**: append-only timeline (`order_id`, `status`, `lat`, `lng`, `created_at`).
+`id` (UUID PK), `event_id` (**unique**, `uk_webhook_events_event_id`), `event_type`, `order_id`, `processed_at` — makes webhook handling idempotent under retries and concurrent deliveries.
 
-**Rider location state** lives in Redis, not PostgreSQL:
+**`tracking_events`** (append-only timeline for SSE and AI support)
 
-- `GEO` key `riders:geo` — `GEOADD riders:geo lng lat <riderId>` on every ping.
-- Hash `rider:last_seen` — `HSET` timestamp per rider.
-- `rider:status:<id>` — online/offline and active order count (atomic counter).
+`id` (UUID PK), `order_id`, `status`, `lat`, `lng`, `eta_seconds`, `created_at`. Index `(order_id, created_at)`.
+
+**Redis state** (never the source of truth for business data):
+
+- GEO key `riders:geo` — `GEOADD riders:geo lng lat <riderId>` on every ping.
+- Hash `rider:last_seen` — `riderId -> lastSeenEpochMs`.
+- Sorted set `riders:online` — scored by `lastSeenEpochMs`; the offline sweep queries only stale members with `ZRANGEBYSCORE` and evicts each with an atomic Lua compare-and-delete so a concurrent ping is never lost.
+- Stream `dispatch:ready` — dispatch jobs, consumed by consumer group `dispatch-workers`.
+- String keys `lock:order:<orderId>` — short `SET NX PX` locks around dispatch and offer acceptance (released with Lua compare-and-delete).
+
+Tests swap Redis for `InMemoryLocationStore` and `InMemoryDispatchQueue` via `app.riders.location-store=memory` and `app.dispatch.queue-type=memory`.
 
 ---
 
@@ -217,38 +228,40 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 **Flow:**
 
-1. `PATCH/POST /api/orders/:id/status` marks the order `READY` and pushes a job to a Redis Stream (`dispatch:ready`). Nothing is dispatched in the HTTP request.
-2. A single-flight worker consumes the stream and looks for the nearest available rider inside a radius using `GEOSEARCH riders:geo FROMMEMBER ... BYRADIUS ... ASC`.
-3. It creates an offer with a **30-second expiry** and notifies the rider.
+1. `POST /api/orders/:id/status` marks the order `READY` and publishes `OrderReadyEvent`. Its `@TransactionalEventListener(phase = AFTER_COMMIT)` listener pushes a job to the Redis Stream `dispatch:ready` — nothing is dispatched inside the HTTP request.
+2. A pool of `DISPATCH_WORKER_THREADS` (default 4) consumers reads the stream through consumer group `dispatch-workers` and searches for the nearest available rider inside `DISPATCH_RADIUS_KM` using `GEOSEARCH riders:geo BYRADIUS ... ASC`.
+3. It creates an offer with a **30-second expiry** (`uk_offers_pending_order` enforces one pending offer per order).
 4. When the rider accepts, the server atomically claims the offer and assigns the order.
-5. If the offer expires or is declined, the worker offers the order to the next rider.
+5. If the offer expires or the rider is at capacity, the expiry sweeper cancels/expires it and re-enqueues the order so the next nearest rider gets it.
 
 **Preventing double assignment**
 
+- A per-order Redis lock (`lock:order:<orderId>`, `SET NX PX`) serializes dispatch and acceptance across app instances.
 - Offer claim is a single conditional update inside a transaction:
 
   ```sql
   UPDATE offers
-     SET status = 'ACCEPTED', accepted_at = now()
+     SET status = 'ACCEPTED', pending_order_id = null, responded_at = now()
    WHERE id = :offerId
+     AND rider_id = :riderId
      AND status = 'PENDING'
      AND expires_at > now()
-  RETURNING order_id, rider_id;
   ```
 
-  If it updates 0 rows, the offer is expired, already accepted, or cancelled.
+  If it updates 0 rows, the offer is expired, already accepted, or cancelled → `409 OFFER_EXPIRED` / `OFFER_NOT_AVAILABLE`.
 
-- The unique partial index `uq_active_assignment_per_order` is the database-level backstop: even if two transactions raced, only one insert succeeds.
-- **Capacity** is checked atomically before assignment:
+- Order assignment is also conditional (`UPDATE orders SET rider_id = :riderId WHERE id = :orderId AND status = 'READY' AND rider_id IS NULL`).
+- The unique constraint `uk_assignments_active_order` on `assignments.active_order_id` is the database-level backstop: even if two transactions raced, only one active assignment insert succeeds → `409 ORDER_ALREADY_ASSIGNED`.
+- **Capacity** is reserved atomically before assignment:
 
   ```sql
-  UPDATE riders
+  UPDATE rider_profiles
      SET active_orders = active_orders + 1
-   WHERE id = :riderId
+   WHERE user_id = :riderId
      AND active_orders < capacity;
   ```
 
-  Zero rows updated means the rider is full; the transaction rolls back and the order is re-queued.
+  Zero rows updated means the rider is full → `409 RIDER_AT_CAPACITY`; the transaction rolls back the offer claim, the pending offer is cancelled immediately, and the order re-dispatches.
 
 **Late accept after timeout**
 
@@ -284,8 +297,10 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
   - rider location pings for the assigned rider;
   - order status changes.
 - Heartbeat comment every 15 seconds keeps proxies from closing idle connections.
-- **ETA** = haversine distance from rider to drop-off ÷ rolling average speed (with a floor) + a small handover buffer. Recomputed on every ping; `null`/omitted when no rider is assigned or the order is delivered/cancelled.
+- **ETA** = haversine distance from the rider to drop-off ÷ `max(5 km/h, TRACKING_AVERAGE_SPEED_KMH)` + a handover buffer (`TRACKING_HANDOVER_BUFFER_SECONDS`), with a 30-second floor. Recomputed on every ping; `null`/omitted when no rider is assigned, there are no drop-off coordinates, or the order is delivered/cancelled.
+- Timeline rows are persisted to `tracking_events` before commit using the same transaction/connection as the status/assignment change; SSE updates are still broadcast strictly after commit so clients never observe uncommitted state. Rider GPS pings persist timeline rows only while an SSE subscriber is watching the order.
 - Access check: only the order's customer, its restaurant, the assigned rider, or an admin may subscribe.
+- Spring Security permits `ASYNC`/`ERROR` dispatches so the SSE stream can complete normally.
 
 **Why SSE over WebSocket:** updates are one-way server → client, SSE works over plain HTTP, reconnects automatically, and is simpler to test with `curl`.
 
@@ -304,16 +319,18 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 11. AI support (planned Day 6)
+## 11. AI support (implemented Day 6)
 
 - `POST /api/support/ask` answers questions like “where is my order?” and “why is it late?”.
-- The model is given **tools** that read real data:
-  - `get_order(order_id)` — status, timestamps, restaurant, ETA;
-  - `get_tracking_events(order_id)` — timeline;
-  - `get_delay_reasons(order_id)` — prep delay, no rider available, rider delay, traffic, weather, payment failure.
-- The prompt forbids inventing a status: if a tool returns no data, the answer says it cannot find the order.
-- A deterministic fallback (no LLM key configured) produces the same grounded answers from templates, so the endpoint always works.
-- Delay classification for ops returns a structured reason per delayed order.
+- It calls real read-only tools:
+  - `get_order(order_id)` — status, payment state, timestamps, rider, drop-off;
+  - `get_latest_order_for_customer(customer_id)` — used when a customer omits `order_id`;
+  - `get_tracking_events(order_id)` — committed timeline;
+  - `get_delay_reasons(order_id)` — prep delay, no rider available, rider delay, payment pending/failed, cancelled.
+- Every tool invocation is recorded in the response `tool_calls` array with its arguments and observed result.
+- The assistant is **deterministic** (no external LLM key required): answers are composed only from tool output, so the endpoint is reliable, testable, and never invents a status. If the order is missing it returns `found: false` with `delay_reason: NOT_FOUND` and no `status`; if it exists but the caller has no access it returns `403`.
+- `GET /api/support/orders/{orderId}/delay` exposes the same delay classification for ops dashboards.
+- The tool layer is isolated in `SupportTools`, so an LLM can be placed in front of the same grounded tool calls later without changing the contract.
 
 ---
 
@@ -351,4 +368,4 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
 | 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
-| 6 | AI support, eval hooks, simulator, deploy | Live URL passes smoke test; README + ARCHITECTURE complete |
+| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass (59/59 total); `scripts/simulate.py` verified 200 orders / 100 moving riders (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |

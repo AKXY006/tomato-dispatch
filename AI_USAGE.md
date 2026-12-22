@@ -79,7 +79,7 @@ This project is built with AI assistance as a pair-programming tool. This log re
 |---|---|---|
 | Dispatch model & atomicity | Drafted `Assignment` (`uk_assignments_active_order`), `Offer.pendingOrderId` (`uk_offers_pending_order`), conditional SQL updates (`claimOffer`, `reserveCapacity`, `releaseCapacity`, `assignRider`, `cancelPendingOffer`), `OrderReadyEvent` `AFTER_COMMIT` listener | Verified DB-level uniqueness works identically on PostgreSQL and H2 |
 | Async queue & Lua guard | Drafted `DispatchQueue`, `RedisDispatchQueue` (Redis Streams `dispatch:ready` + consumer group), `InMemoryDispatchQueue`, `DispatchGuard`, `RedisDispatchGuard` (`SET NX PX` + Lua compare-and-delete), `DispatchWorker`, `OfferExpirySweeper` | Caught and fixed `maxCandidates=20` saturation bug and full-rider offer cancellation via the 100 riders / 300 orders test |
-| Live tracking (SSE) | Drafted `TrackingEvent`, `EtaCalculator`, `TrackingService`, `TrackingEventListener`, `TrackingController` (`GET /api/orders/{id}/track`) with heartbeats and O(1) unsubscribed ping fast-path | Fixed `SecurityConfig` `DispatcherType.ASYNC, ERROR` permit-all for SSE completion and `REQUIRES_NEW` transaction for `AFTER_COMMIT` timeline persistence |
+| Tracking timeline persistence | Persisted status/assignment snapshots inside the committing transaction (`BEFORE_COMMIT`) and kept SSE fan-out `AFTER_COMMIT`; rider GPS pings own transaction only when SSE subscribers exist | Diagnosed Hikari pool starvation/deadlock caused by `REQUIRES_NEW` timeline writes holding two connections per concurrent status update; 59/59 tests and 200 orders / 100 riders simulator pass |
 | Payment webhook | Drafted `Payment`, `WebhookEvent` (unique `event_id`), `PaymentSignatureVerifier` (raw-body HMAC-SHA256, 300s replay window, constant-time compare), `PaymentWebhookService`, `PaymentWebhookController` | Verified Jackson 3 (`tools.jackson.databind`) compatibility and exact `X-Signature` contract |
 | Tests | Drafted `DispatchFlowTest` (5), `DispatchRaceTest` (5, incl. 100/300 sim), `RedisDispatchGuardTest` (2), `PaymentWebhookTest` (5), `TrackingFlowTest` (3) | Ran `mvn test` — **53/53 passing** |
 | Docs | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log | Checked contract status, env vars, and test counts |
@@ -88,4 +88,15 @@ This project is built with AI assistance as a pair-programming tool. This log re
 
 ---
 
-_Future entries will be appended on Day 6._
+### 2026-12-22 — Day 6: AI support, eval hooks, simulator, final docs
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| AI support | Drafted `DelayReason`, `SupportTools` (`get_order`, `get_tracking_events`, `get_delay_reasons`), `SupportService`, `SupportController` (`POST /api/support/ask`, `GET /api/support/orders/{orderId}/delay`) | Verified grounded deterministic tool-call answers never invent a status and enforce order ownership |
+| Eval hooks | Drafted `EvalService`, `EvalController`, `EvalActorsRequest`, `EvalActorsResponse` (`POST /api/eval/actors`) | Verified `EVAL_ENABLED` gate (`404 EVAL_DISABLED`), exact JSON contract, seeded online riders, and usable JWTs |
+| Simulator | Drafted `scripts/simulate.py` (stdlib Python 3, 200 orders + 100 moving riders, HMAC-signed webhooks, duplicate-assignment assertion) | Reviewed CLI flags and end-to-end flow |
+| Tests | Drafted `SupportFlowTest` (3), `EvalActorsTest` (1), `EvalActorsEnabledTest` (1) | Ran `mvn test` — **59/59 passing** |
+| Simulator load tuning | Diagnosed load failure (first default Hikari pool of 10, then `REQUIRES_NEW` tracking writes holding a second connection per concurrent status update); switched simulator HTTP client to persistent keep-alive connections with retry, and made Hikari pool/Tomcat threads configurable via env | Live 200 orders / 100 moving riders run: created=200, paid=200, ready=200, accepted=200, delivered=200, riders_active=100, errors=0, zero duplicate assignments |
+| Docs | Updated `README.md`, `ARCHITECTURE.md`, `AI_USAGE.md`, `.env.example`, and added `render.yaml` | Checked complete contract table, env vars, and Render deploy instructions |
+
+**Outcome:** All 6 days implemented; 59/59 tests pass; 200-order / 100-rider simulator passes with zero errors. Remaining manual step: push to public GitHub repo and deploy to Render with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`.

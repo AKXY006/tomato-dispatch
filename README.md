@@ -4,8 +4,8 @@ Backend for a food-delivery marketplace that handles **50,000 orders per day in 
 
 Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, modular monolith.
 
-> **Live deployment:** _pending — scheduled for Day 6 of the build (see [Roadmap](#roadmap))._
-> The API contract, docs, and run instructions below are already final.
+> **Status:** All 6 days implemented — **59/59 automated tests passing** (including the 100 riders / 300 orders concurrency test, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders end-to-end simulation.
+> This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
 
 ---
 
@@ -25,6 +25,8 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - [Dispatch API](#dispatch-api)
 - [Live Tracking (SSE)](#live-tracking-sse)
 - [Payments Webhook](#payments-webhook)
+- [AI Support](#ai-support)
+- [Eval Hooks & Simulator](#eval-hooks--simulator)
 - [Error format](#error-format)
 - [Required contract status](#required-contract-status)
 - [Tests](#tests)
@@ -82,10 +84,15 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 
 - `GET /api/orders/{id}/track` streams `text/event-stream` events (`snapshot`, `assigned`, `status`, `location`, plus `: heartbeat` comments every 15s) to the customer, restaurant, assigned rider, or admin.
 - `EtaCalculator` computes `eta_seconds` and `distance_km` from haversine distance / average urban speed + handover buffer, recomputed on every rider GPS ping (`null` once `DELIVERED`/`CANCELLED`).
-- `TrackingEvent` rows persist committed timeline snapshots (`REQUIRES_NEW` transaction) for Day 6 AI support tools.
+- `TrackingEvent` rows persist a timeline snapshot in the same committing transaction as each status/assignment change (SSE fan-out still runs strictly `AFTER_COMMIT`; rider location pings outside a transaction use a committed write), feeding Day 6 AI support tools.
 - `POST /api/payments/webhook` verifies `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` over the **raw body bytes** with a 300s replay window and constant-time comparison (`MessageDigest.isEqual`), de-duplicates `event_id` via unique `webhook_events`, checks exact order total match, and unlocks `PLACED -> ACCEPTED` on `payment.succeeded`.
 
-**Next day:** AI support (`POST /api/support/ask`), eval hooks (`POST /api/eval/actors`), 200-order/100-rider simulator, live deploy. See [Roadmap](#roadmap).
+**Day 6 — grounded AI support, eval hooks, simulator, deploy prep (done):**
+
+- `POST /api/support/ask` answers `"where is my order?"` and `"why is it late?"` strictly from real DB/Redis state via tool calls (`get_order`, `get_tracking_events`, `get_delay_reasons`), returning exact `status`, `eta_seconds`, `delay_reason`, and executed `tool_calls`. Never invents a status (`found: false`, `delay_reason: NOT_FOUND` when missing).
+- `GET /api/support/orders/{orderId}/delay` returns structured delay classification for ops (`NONE`, `PAYMENT_PENDING`, `PAYMENT_FAILED`, `PREP_DELAY`, `NO_RIDER_AVAILABLE`, `RIDER_DELAY`, `CANCELLED`).
+- `POST /api/eval/actors` (flag-gated by `EVAL_ENABLED=true`, returns `404 EVAL_DISABLED` otherwise) implements the exact test hook contract, creates `RiderProfile`s with the requested `rider_capacity`, seeds riders online near `near.{lat,lng}`, and returns usable JWTs.
+- `scripts/simulate.py` (stdlib Python 3) simulates **200 orders + 100 moving riders** end-to-end (eval actors → orders → HMAC webhooks → accept → pickup → deliver) and asserts zero double assignments.
 
 ---
 
@@ -189,9 +196,13 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `PORT` | HTTP port | `8080` |
 | `DB_URL` | JDBC URL | `jdbc:postgresql://localhost:5432/tomato` |
 | `DB_USERNAME` / `DB_PASSWORD` | DB credentials | `tomato` / `tomato` |
+| `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` | Hikari connection pool size | `20` / `5` |
+| `DB_POOL_CONNECTION_TIMEOUT_MS` | Hikari wait timeout | `10000` |
 | `JPA_DDL_AUTO` | Hibernate schema mode | `update` |
 | `REDIS_HOST` / `REDIS_PORT` | Redis connection | `localhost` / `6379` |
 | `REDIS_PASSWORD` | Redis auth (managed Redis) | _empty_ |
+| `REDIS_SSL_ENABLED` | Enable TLS for managed Redis | `false` |
+| `TOMCAT_MAX_THREADS` / `TOMCAT_ACCEPT_COUNT` | HTTP worker and accept queue sizing | `200` / `200` |
 | `JWT_SECRET` | HS256 signing key, **32+ bytes** | dev-only value |
 | `JWT_TTL` | Token lifetime (ISO-8601) | `PT24H` |
 | `DEMO_SEED` | Create demo accounts | `false` |
@@ -485,6 +496,51 @@ Content-Type: application/json
 
 ---
 
+## AI Support
+
+Grounded Q&A backed by real read-only tool calls (`get_order`, `get_tracking_events`, `get_delay_reasons`):
+
+```bash
+curl -X POST http://localhost:8080/api/support/ask \
+  -H "Authorization: Bearer <customerToken>" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "why is it late?", "order_id": "<orderId>"}'
+```
+
+Returns `answer`, `found`, exact `status` (omitted when not found — never invented), `delay_reason`, `eta_seconds`, `tool_calls`, and `mode`. If `order_id` is omitted for a `CUSTOMER`, the assistant looks up their latest order.
+
+Ops delay classification endpoint: `GET /api/support/orders/{orderId}/delay`.
+
+---
+
+## Eval Hooks & Simulator
+
+### Eval actors hook
+
+Enabled only when `EVAL_ENABLED=true` (returns `404 EVAL_DISABLED` otherwise):
+
+```bash
+curl -X POST http://localhost:8080/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{"riders": 100, "restaurants": 5, "customers": 20, "near": {"lat": 12.9716, "lng": 77.5946}, "rider_capacity": 2}'
+```
+
+Returns: `{"riders": [{"id", "token", "capacity"}], "restaurants": [{"id", "token"}], "customers": [{"id", "token"}]}`.
+
+### Load simulator (G2)
+
+```bash
+python3 scripts/simulate.py \
+  --base-url http://localhost:8080 \
+  --orders 200 \
+  --riders 100 \
+  --webhook-secret whsec_aiopen_r2_test
+```
+
+Uses only the Python 3 standard library. Uses persistent keep-alive connections per worker thread with retries. Verified locally: 200 orders created, paid, READY, accepted, and delivered by 100 moving riders in ~69s with 0 errors and 0 double assignments.
+
+---
+
 ## Error format
 
 Every error uses the same JSON envelope:
@@ -528,12 +584,12 @@ The security entry point and access-denied handler use the same envelope, so cli
 | `GET /api/orders/:id` | ✅ Day 2 |
 | `GET /api/orders/:id/track` (SSE) | ✅ Day 5 |
 | `GET /docs` | ✅ Day 1 |
-| `POST /api/eval/actors` (flag-gated) | Day 6 |
+| `POST /api/eval/actors` (flag-gated) | ✅ Day 6 |
 | `GET /api/riders/:id/offers` | ✅ Day 3 |
 | `POST /api/payments/webhook` (HMAC) | ✅ Day 5 |
-| `POST /api/support/ask` | Day 6 |
+| `POST /api/support/ask` | ✅ Day 6 |
 
-Implemented so far: Days 1–5 (auth/docs/errors, orders/state machine/idempotency, rider locations/offline sweep/offers, async dispatch worker & atomic accept, SSE tracking + ETA, signed payment webhooks).
+All required endpoints and automated test hooks are implemented.
 
 ---
 
@@ -543,10 +599,11 @@ Implemented so far: Days 1–5 (auth/docs/errors, orders/state machine/idempoten
 mvn test
 ```
 
-- **53 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 5 payment webhook + 3 SSE tracking).
+- **59 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 1 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook).
 - Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, and `InMemoryDispatchQueue`; PostgreSQL and Redis are **not** required for tests.
-- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
 - Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.
+- Support & eval coverage: grounded tool-call answers for `"where is my order?"` and `"why is it late?"`, delay classification (`PAYMENT_PENDING`, `PAYMENT_FAILED`, `NO_RIDER_AVAILABLE`, `PREP_DELAY`), unknown order never invents a status, RBAC, eval flag off (`404 EVAL_DISABLED`) and flag on exact JSON contract + usable JWTs.
 
 ---
 
@@ -568,7 +625,12 @@ src/main/java/com/tomato/dispatch/
 ├── tracking/        # SSE emitter hub, ETA calculator, timeline persistence
 │   └── dto/
 ├── payments/        # HMAC signature verifier, idempotent webhook handler
+├── support/         # grounded AI support tool calls & delay classification
+│   └── dto/
+├── eval/            # flag-gated /api/eval/actors test harness
+│   └── dto/
 ├── repository/      # Spring Data repositories
+scripts/simulate.py  # 200-order / 100-moving-rider stdlib simulator
 ├── security/        # JWT service, filter, entry point, access denied handler
 └── web/             # root redirect
 
@@ -595,12 +657,12 @@ AI_USAGE.md
 
 ## Deployment and uptime
 
-Planned target: **Render** (Docker web service) + managed PostgreSQL + managed Redis, all on free tiers.
+Planned target: **Render** (Docker web service) + managed PostgreSQL + managed Redis, all on free tiers. A `render.yaml` blueprint is included for the web service; create the databases/Redis separately and paste their credentials when prompted.
 
 The submission requires the live link to keep working until **31 January**:
 
 1. Deploy the Docker image to Render.
-2. Set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `JWT_SECRET`, `DEMO_SEED`, and (for evaluation) `EVAL_ENABLED=true`.
+2. Set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `DEMO_SEED`, and (for evaluation) `EVAL_ENABLED=true`.
 3. Point an uptime monitor (UptimeRobot / cron-job.org) at `/actuator/health` every 10 minutes so the free instance does not sleep for long.
 4. Verify `/docs` and `/actuator/health` in an incognito window.
 
@@ -623,7 +685,7 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 | 3 | Rider profiles, Redis GEO location ingest, offline detection, offers API | ✅ Done |
 | 4 | Dispatch worker, 30s offers, atomic accept, capacity, race tests | ✅ Done |
 | 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ✅ Done |
-| 6 | AI support with tool calls, eval hooks, simulator, deployment, docs | ⏳ Next |
+| 6 | AI support with tool calls, eval hooks, simulator, deployment prep, docs | ✅ Done |
 
 **Good-to-have (if time allows):** batching two orders per rider, surge-aware assignment, rate limiting.
 
