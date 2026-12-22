@@ -51,6 +51,22 @@ public class RedisDispatchQueue implements DispatchQueue {
         if (!ensureConsumerGroup()) {
             return List.of();
         }
+        try {
+            return readBatch(maxCount);
+        } catch (RuntimeException ex) {
+            if (!isMissingGroup(ex)) {
+                throw ex;
+            }
+            // Redis was flushed/restarted and lost the stream and consumer group.
+            groupInitialized.set(false);
+            if (!ensureConsumerGroup()) {
+                return List.of();
+            }
+            return readBatch(maxCount);
+        }
+    }
+
+    private List<DispatchMessage> readBatch(int maxCount) {
         StreamReadOptions options = StreamReadOptions.empty()
                 .count(Math.max(1, maxCount))
                 .block(Duration.ofMillis(200));
@@ -79,6 +95,18 @@ public class RedisDispatchQueue implements DispatchQueue {
             }
         }
         return messages;
+    }
+
+    private boolean isMissingGroup(Throwable ex) {
+        Throwable current = ex;
+        while (current != null) {
+            String message = current.getMessage();
+            if (message != null && (message.contains("NOGROUP") || message.contains("no such key"))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     @Override
