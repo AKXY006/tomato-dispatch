@@ -234,6 +234,44 @@ class DispatchFlowTest {
     }
 
     @Test
+    void waitingReadyOrderIsRequeuedAndOfferedOnceRiderCapacityFreesUp() throws Exception {
+        Actor customer = register("CUSTOMER");
+        Actor restaurant = register("RESTAURANT");
+        Actor rider = register("RIDER");
+        RiderProfile profile = riderProfileRepository.findByUserId(rider.id()).orElseThrow();
+        profile.setCapacity(1);
+        riderProfileRepository.saveAndFlush(profile);
+        locationStore.updateLocation(rider.id(), 12.9716, 77.5946, Instant.now());
+
+        UUID firstOrderId = createPaidReadyOrder(customer, restaurant, "disp-retry-1");
+        Offer firstOffer = dispatchService.tryDispatch(firstOrderId).orElseThrow();
+        assertEquals(200, mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + firstOffer.getId() + "/accept")
+                        .header("Authorization", "Bearer " + rider.token()))
+                .andReturn().getResponse().getStatus());
+
+        UUID waitingOrderId = createPaidReadyOrder(customer, restaurant, "disp-retry-2");
+        dispatchQueue.clear();
+        // Rider is at capacity, so the initial attempt creates no offer.
+        assertTrue(dispatchService.tryDispatch(waitingOrderId).isEmpty());
+        assertTrue(offerRepository.findOfferedRiderIdsByOrderId(waitingOrderId).isEmpty());
+
+        // Rider delivers the first order and capacity is freed.
+        assertEquals(200, changeStatus(rider.token(), firstOrderId.toString(), "PICKED_UP").getResponse().getStatus());
+        assertEquals(200, changeStatus(rider.token(), firstOrderId.toString(), "DELIVERED").getResponse().getStatus());
+        assertEquals(0, riderProfileRepository.findByUserId(rider.id()).orElseThrow().getActiveOrders());
+
+        // The sweeper's retry re-enqueues the waiting READY order and dispatch offers it.
+        int requeued = dispatchService.requeueWaitingReadyOrders(Instant.now().plusSeconds(5));
+        assertEquals(1, requeued);
+        assertEquals(1, dispatchQueue.size());
+        UUID queuedOrderId = dispatchQueue.poll(1).getFirst().orderId();
+        assertEquals(waitingOrderId, queuedOrderId);
+
+        Offer secondOffer = dispatchService.tryDispatch(waitingOrderId).orElseThrow();
+        assertEquals(rider.id(), secondOffer.getRiderId());
+    }
+
+    @Test
     void cancelledOrderDoesNotEnqueueDispatch() throws Exception {
         Actor customer = register("CUSTOMER");
         Actor restaurant = register("RESTAURANT");

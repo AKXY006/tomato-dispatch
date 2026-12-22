@@ -1,6 +1,7 @@
 package com.tomato.dispatch.repository;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -10,6 +11,7 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import com.tomato.dispatch.domain.OfferStatus;
 import com.tomato.dispatch.domain.Order;
 import com.tomato.dispatch.domain.OrderStatus;
 
@@ -37,4 +39,21 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
                     @Param("riderId") UUID riderId,
                     @Param("ready") OrderStatus ready,
                     @Param("now") Instant now);
+
+    @Query("""
+            select o.id from Order o
+             where o.status = :ready
+               and o.riderId is null
+               and o.readyAt is not null
+               and o.readyAt <= :readyBefore
+               and not exists (
+                   select 1 from Offer f
+                    where f.orderId = o.id
+                      and f.status = :pending
+               )
+             order by o.readyAt asc
+            """)
+    List<UUID> findReadyOrderIdsAwaitingDispatch(@Param("ready") OrderStatus ready,
+                                                 @Param("pending") OfferStatus pending,
+                                                 @Param("readyBefore") Instant readyBefore);
 }

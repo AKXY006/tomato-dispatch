@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +58,8 @@ public class DispatchService {
 
     private static final Logger log = LoggerFactory.getLogger(DispatchService.class);
     private static final Duration LOCK_TTL = Duration.ofSeconds(5);
+    private static final Duration RETRY_INTERVAL = Duration.ofSeconds(3);
+    private static final Duration FIRST_ATTEMPT_GRACE = Duration.ofSeconds(2);
 
     private final OrderRepository orderRepository;
     private final OfferRepository offerRepository;
@@ -69,6 +72,7 @@ public class DispatchService {
     private final ApplicationEventPublisher eventPublisher;
     private final AppProperties properties;
     private final Clock clock;
+    private final ConcurrentHashMap<UUID, Instant> retryEnqueuedAt = new ConcurrentHashMap<>();
 
     public DispatchService(OrderRepository orderRepository,
             OfferRepository offerRepository,
@@ -361,10 +365,49 @@ public class DispatchService {
                 expiredCount++;
                 Order order = orderRepository.findById(offer.getOrderId()).orElse(null);
                 if (order != null && order.getStatus() == OrderStatus.READY && order.getRiderId() == null) {
+                    retryEnqueuedAt.put(order.getId(), now);
                     dispatchQueue.enqueue(order.getId());
                 }
             }
         }
         return expiredCount;
+    }
+
+    /**
+     * Retries dispatch for READY orders that have no rider and no pending offer.
+     * This covers the case where the initial dispatch attempt found no eligible
+     * rider (all riders offline/full), so no offer exists for the expiry sweeper
+     * to requeue later. Re-enqueueing is throttled per order.
+     */
+    public int requeueWaitingReadyOrders() {
+        return requeueWaitingReadyOrders(Instant.now(clock));
+    }
+
+    public int requeueWaitingReadyOrders(Instant now) {
+        List<UUID> waiting = orderRepository.findReadyOrderIdsAwaitingDispatch(
+                OrderStatus.READY, OfferStatus.PENDING, now.minus(FIRST_ATTEMPT_GRACE));
+        if (waiting.isEmpty()) {
+            pruneRetryState(now);
+            return 0;
+        }
+        int requeued = 0;
+        for (UUID orderId : waiting) {
+            Instant last = retryEnqueuedAt.get(orderId);
+            if (last != null && last.plus(RETRY_INTERVAL).isAfter(now)) {
+                continue;
+            }
+            retryEnqueuedAt.put(orderId, now);
+            dispatchQueue.enqueue(orderId);
+            requeued++;
+        }
+        pruneRetryState(now);
+        return requeued;
+    }
+
+    private void pruneRetryState(Instant now) {
+        if (retryEnqueuedAt.size() > 2000) {
+            retryEnqueuedAt.entrySet().removeIf(
+                    entry -> entry.getValue().plus(Duration.ofMinutes(1)).isBefore(now));
+        }
     }
 }

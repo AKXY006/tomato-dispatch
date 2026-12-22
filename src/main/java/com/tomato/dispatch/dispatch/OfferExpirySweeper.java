@@ -26,10 +26,11 @@ public class OfferExpirySweeper {
     public int sweep() {
         try {
             int expired = dispatchService.expireAndRequeueOverdueOffers();
-            if (expired > 0) {
-                log.info("Expired {} overdue offer(s) and re-queued eligible orders", expired);
+            int retried = dispatchService.requeueWaitingReadyOrders();
+            if (expired > 0 || retried > 0) {
+                log.info("Expired {} overdue offer(s) and re-queued {} waiting order(s)", expired, retried);
             }
-            return expired;
+            return expired + retried;
         } catch (RuntimeException ex) {
             log.warn("Offer expiry sweep failed: {}", ex.getMessage());
             return 0;
