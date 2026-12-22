@@ -6,6 +6,10 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/tomato}
     username: ${DB_USERNAME:tomato}
     password: ${DB_PASSWORD:tomato}
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:20}
+      minimum-idle: ${DB_POOL_MIN_IDLE:5}
+      connection-timeout: ${DB_POOL_CONNECTION_TIMEOUT_MS:10000}
 
   jpa:
     hibernate:
@@ -20,6 +24,9 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      ssl:
+        enabled: ${REDIS_SSL_ENABLED:false}
       timeout: 2s
 
   jackson:
@@ -28,6 +35,10 @@ spring:
 server:
   port: ${PORT:8080}
   forward-headers-strategy: framework
+  tomcat:
+    threads:
+      max: ${TOMCAT_MAX_THREADS:200}
+    accept-count: ${TOMCAT_ACCEPT_COUNT:200}
 
 springdoc:
   swagger-ui:

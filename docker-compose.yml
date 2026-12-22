@@ -46,6 +46,8 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef0123456789abcdef}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-dev-only-webhook-secret-change-me}
+      REQUIRE_PAYMENT_BEFORE_ACCEPT: ${REQUIRE_PAYMENT_BEFORE_ACCEPT:-true}
       EVAL_ENABLED: ${EVAL_ENABLED:-false}
       DEMO_SEED: ${DEMO_SEED:-true}
       DEMO_PASSWORD: ${DEMO_PASSWORD:-Password123!}

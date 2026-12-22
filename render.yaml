@@ -1,0 +1,48 @@
+# Render Blueprint: one Docker web service.
+# Provision PostgreSQL and Redis separately (Render Key Value / Neon / Upstash)
+# and fill the values in the Render dashboard when prompted (sync: false).
+services:
+  - type: web
+    name: tomato-dispatch
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /actuator/health
+    autoDeploy: true
+    envVars:
+      - key: DB_URL
+        sync: false
+      - key: DB_USERNAME
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_POOL_MAX_SIZE
+        value: "20"
+      - key: DB_POOL_MIN_IDLE
+        value: "5"
+      - key: DB_POOL_CONNECTION_TIMEOUT_MS
+        value: "10000"
+      - key: JPA_DDL_AUTO
+        value: update
+      - key: REDIS_HOST
+        sync: false
+      - key: REDIS_PORT
+        sync: false
+      - key: REDIS_PASSWORD
+        sync: false
+      - key: REDIS_SSL_ENABLED
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_TTL
+        value: PT24H
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: DEMO_SEED
+        value: "true"
+      - key: EVAL_ENABLED
+        value: "true"
+      - key: TOMCAT_MAX_THREADS
+        value: "200"
+      - key: TOMCAT_ACCEPT_COUNT
+        value: "200"
