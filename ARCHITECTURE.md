@@ -66,6 +66,7 @@ This document describes the system design, data model, concurrency strategy, and
 | `payments` | HMAC webhook verification, idempotent event processing | ✅ Implemented (Day 5) |
 | `support` | Grounded AI answers via tool calls, delay classification | ✅ Implemented (Day 6) |
 | `eval` | Flag-gated actor factory for automated tests | ✅ Implemented (Day 6) |
+| `ratelimit` | Bonus Redis Lua fixed-window limiter + servlet filter | ✅ Implemented (bonus) |
 
 ---
 
@@ -270,7 +271,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 **Worker safety**
 
 - Redis Streams consumer groups give at-least-once delivery; the worker is idempotent (creating an offer for an order that already has an active offer is a no-op).
-- A sweep job expires overdue offers and re-queues the order if it is still `READY` and unassigned.
+- A sweep job expires overdue offers and re-queues the order if it is still `READY` and unassigned. It also scans for `READY` orders with no rider and no `PENDING` offer (e.g. every rider was full/offline when the order became ready) and re-enqueues them with a 3-second per-order throttle, so waiting orders are offered as soon as capacity or availability returns.
 
 ---
 
@@ -334,7 +335,20 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 12. Trade-offs
+## 12. Rate limiting (bonus, implemented)
+
+- `RateLimitFilter` runs after the security chain and applies a fixed-window budget per subject and endpoint:
+  - `POST /api/auth/login`: 20/min per client IP (`X-Forwarded-For` first hop, then `X-Real-IP`, then socket address);
+  - `POST /api/orders`: 600/min per authenticated customer;
+  - `POST /api/riders/{id}/location`: 30/sec per authenticated rider;
+  - `POST /api/support/ask`: 30/min per authenticated user.
+- `RedisRateLimiter` executes one atomic Lua script on key `rl:<rule>:<subject>:<floor(now/window)>` that increments the counter and sets `PEXPIRE` on the first request. The fixed-window key means each window naturally rolls over and all app instances share the same counters; tests use `InMemoryRateLimiter` with an injectable `Clock`.
+- Over-limit requests return `429 Too Many Requests` with the standard error envelope (`code: RATE_LIMITED`), `Retry-After`, and `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` headers (also exposed through CORS).
+- If Redis is temporarily unavailable the limiter fails open (allows the request and logs a warning) so a rate-limit outage cannot block order ingestion. All limits and the store are env-configurable (`RATE_LIMIT_*`).
+
+---
+
+## 13. Trade-offs
 
 | Decision | Benefit | Cost / mitigation |
 |---|---|---|
@@ -349,7 +363,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 13. Capacity sanity check (50k orders/day)
+## 14. Capacity sanity check (50k orders/day)
 
 - Average: ~0.58 orders/sec; peak (10×): ~6 orders/sec.
 - Dispatch work per order: a few Redis reads and one offer row — well within a single worker.
@@ -359,7 +373,7 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 
 ---
 
-## 14. Day-by-day mapping
+## 15. Day-by-day mapping
 
 | Day | Deliverable | Verification |
 |---|---|---|
@@ -368,4 +382,5 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
 | 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
-| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass (59/60 total); `scripts/simulate.py` verified 200 orders / 100 moving riders (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
+| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass; `scripts/simulate.py` verified 200 orders / 100 moving riders and 300 orders / 100 riders in 64.8s (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
+| Bonus | Redis fixed-window rate limiting + waiting `READY` order retry | ✅ 68/68 tests pass (new: waiting-order retry, rate limit 429/envelope/headers/isolation/window reset, Redis limiter Lua + fail-open) |

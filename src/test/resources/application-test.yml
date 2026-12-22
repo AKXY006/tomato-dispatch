@@ -48,3 +48,10 @@ app:
   payments:
     webhook-secret: whsec_aiopen_r2_test
     replay-window: PT300S
+  rate-limit:
+    enabled: true
+    store: memory
+    login-per-minute: 100000
+    orders-per-minute: 100000
+    location-per-second: 100000
+    support-per-minute: 100000

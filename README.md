@@ -4,7 +4,7 @@ Backend for a food-delivery marketplace that handles **50,000 orders per day in 
 
 Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, modular monolith.
 
-> **Status:** All 6 days implemented — **60/60 automated tests passing** (including the 100 riders / 300 orders concurrency test, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders end-to-end simulation.
+> **Status:** All 6 days implemented - **68/68 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation (and the 300 orders / 100 riders rubric check in ~65s).
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
 > **Live demo (temporary tunnel):** https://space-activities-mats-volleyball.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
 
@@ -79,7 +79,7 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - `DispatchWorker` background threads run `GEOSEARCH` (expanding candidate search if the closest batch is saturated), skip offline/full riders, balance across `activeOrders + pendingOffers < capacity`, and create a `PENDING` offer with a 30s TTL (`uk_offers_pending_order` prevents duplicate pending offers per order).
 - `POST /api/riders/{id}/offers/{offerId}/accept` combines a Redis Lua order lock (`SET NX PX` + atomic compare-and-delete unlock) with conditional SQL updates (`claimOffer` checks `expires_at > now()`, `reserveCapacity` checks `active_orders < capacity`, `assignRider` checks `status = READY AND rider_id IS NULL`) and a DB unique constraint (`uk_assignments_active_order`) on `assignments.active_order_id`.
 - Late accept returns `409 OFFER_EXPIRED`; full rider returns `409 RIDER_AT_CAPACITY` (and cancels the pending offer immediately so the order re-dispatches); `DELIVERED`/`CANCELLED` releases the active assignment and rider capacity.
-- `OfferExpirySweeper` expires overdue offers and re-enqueues unassigned `READY` orders so the next nearest rider gets offered.
+- `OfferExpirySweeper` expires overdue offers and re-enqueues unassigned `READY` orders so the next nearest rider gets offered. It also periodically retries `READY` orders that have no rider and no pending offer (for example when all riders were full or offline at `READY` time), so a waiting order is dispatched as soon as rider capacity or availability returns.
 
 **Day 5 — live tracking (SSE), ETA, signed payments webhook (done):**
 
@@ -94,6 +94,12 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - `GET /api/support/orders/{orderId}/delay` returns structured delay classification for ops (`NONE`, `PAYMENT_PENDING`, `PAYMENT_FAILED`, `PREP_DELAY`, `NO_RIDER_AVAILABLE`, `RIDER_DELAY`, `CANCELLED`).
 - `POST /api/eval/actors` (flag-gated by `EVAL_ENABLED=true`, returns `404 EVAL_DISABLED` otherwise) implements the exact test hook contract, creates `RiderProfile`s with the requested `rider_capacity`, seeds riders online near `near.{lat,lng}`, and returns usable JWTs.
 - `scripts/simulate.py` (stdlib Python 3) simulates **200 orders + 100 moving riders** end-to-end (eval actors → orders → HMAC webhooks → accept → pickup → deliver) and asserts zero double assignments.
+
+**Bonus - Redis rate limiting (done):**
+
+- `RateLimitFilter` applies fixed-window limits on `POST /api/auth/login` (20/min per client IP), `POST /api/orders` (600/min per customer), `POST /api/riders/{id}/location` (30/sec per rider), and `POST /api/support/ask` (30/min per user).
+- Counters are incremented and expired atomically by a Redis Lua script (`rl:<rule>:<subject>:<windowStart>`), so the limits hold across multiple app instances. All limits are env-configurable; if Redis is unavailable the limiter fails open and logs a warning so rate limiting cannot take down order ingestion.
+- Rejections return `429 Too Many Requests` with the standard error envelope (`code: RATE_LIMITED`), `Retry-After`, and `X-RateLimit-Limit/Remaining/Reset` headers.
 
 ---
 
@@ -225,6 +231,12 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `PAYMENT_WEBHOOK_REPLAY_WINDOW` | Max allowed `|now - t|` on webhooks | `PT300S` |
 | `EVAL_ENABLED` | Enable evaluation hooks | `false` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins or `*` | `*` |
+| `RATE_LIMIT_ENABLED` | Enable bonus rate limiting filter | `true` |
+| `RATE_LIMIT_STORE` | `redis` (shared) or `memory` (tests) | `redis` |
+| `RATE_LIMIT_LOGIN_PER_MINUTE` | Login attempts per client IP per minute | `20` |
+| `RATE_LIMIT_ORDERS_PER_MINUTE` | Order create requests per customer per minute | `600` |
+| `RATE_LIMIT_LOCATION_PER_SECOND` | Location pings per rider per second | `30` |
+| `RATE_LIMIT_SUPPORT_PER_MINUTE` | Support questions per user per minute | `30` |
 
 ---
 
@@ -540,6 +552,21 @@ python3 scripts/simulate.py \
 
 Uses only the Python 3 standard library. Uses persistent keep-alive connections per worker thread with retries. Verified locally: 200 orders created, paid, READY, accepted, and delivered by 100 moving riders in ~69s with 0 errors and 0 double assignments.
 
+Rubric load check (**300 orders / 100 riders within 2 minutes**):
+
+```bash
+python3 scripts/simulate.py \
+  --base-url http://localhost:8080 \
+  --orders 300 \
+  --riders 100 \
+  --restaurants 5 \
+  --customers 20 \
+  --rider-capacity 3 \
+  --webhook-secret whsec_aiopen_r2_test
+```
+
+Verified on a fresh PostgreSQL + Redis database: 300 orders created, paid, READY, accepted, and delivered by 100 moving riders in **64.8s**, with 0 errors and 0 double assignments (`unique_orders_assigned = 300`).
+
 ---
 
 ## Error format
@@ -568,6 +595,7 @@ Every error uses the same JSON envelope:
 | 405 | `METHOD_NOT_ALLOWED` |
 | 409 | `EMAIL_ALREADY_EXISTS`, `CONFLICT`, `INVALID_TRANSITION`, `PAYMENT_REQUIRED`, `IDEMPOTENCY_KEY_REUSED` |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` |
+| 429 | `RATE_LIMITED` (also returns `Retry-After` and `X-RateLimit-*` headers) |
 | 500 | `INTERNAL_ERROR` |
 
 The security entry point and access-denied handler use the same envelope, so clients never have to parse HTML error pages.
@@ -600,9 +628,10 @@ All required endpoints and automated test hooks are implemented.
 mvn test
 ```
 
-- **60 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 5 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook).
-- Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, and `InMemoryDispatchQueue`; PostgreSQL and Redis are **not** required for tests.
-- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- **68 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 6 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook + 3 rate limit filter integration + 1 in-memory limiter unit + 3 Redis limiter unit).
+- Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, `InMemoryDispatchQueue`, and `InMemoryRateLimiter`; PostgreSQL and Redis are **not** required for tests.
+- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, waiting `READY` order retried and offered once rider capacity frees up, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- Rate limiting coverage: allowed requests include `X-RateLimit-*` headers, over-limit requests return `429 RATE_LIMITED` with the standard envelope and `Retry-After`, budgets are isolated per customer / user / client IP, fixed windows reset deterministically, and the Redis limiter fails open if Redis is unavailable.
 - Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.
 - Support & eval coverage: grounded tool-call answers for `"where is my order?"` and `"why is it late?"`, delay classification (`PAYMENT_PENDING`, `PAYMENT_FAILED`, `NO_RIDER_AVAILABLE`, `PREP_DELAY`), unknown order never invents a status, RBAC, eval flag off (`404 EVAL_DISABLED`) and flag on exact JSON contract + usable JWTs.
 
@@ -623,6 +652,7 @@ src/main/java/com/tomato/dispatch/
 │   └── dto/
 ├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept
 │   └── dto/
+├── ratelimit/       # bonus Redis Lua fixed-window rate limiter + servlet filter
 ├── tracking/        # SSE emitter hub, ETA calculator, timeline persistence
 │   └── dto/
 ├── payments/        # HMAC signature verifier, idempotent webhook handler
@@ -692,7 +722,9 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 | 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ✅ Done |
 | 6 | AI support with tool calls, eval hooks, simulator, deployment prep, docs | ✅ Done |
 
-**Good-to-have (if time allows):** batching two orders per rider, surge-aware assignment, rate limiting.
+**Bonus implemented:** Redis fixed-window rate limiting (`ratelimit/`) with 429 + `Retry-After` + standard error envelope.
+
+**Good-to-have (remaining optional bonus):** batching two orders per rider, surge-aware assignment.
 
 ---
 

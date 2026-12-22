@@ -101,3 +101,16 @@ This project is built with AI assistance as a pair-programming tool. This log re
 | Docs | Updated `README.md`, `ARCHITECTURE.md`, `AI_USAGE.md`, `.env.example`, and added `render.yaml` | Checked complete contract table, env vars, and Render deploy instructions |
 
 **Outcome:** All 6 days implemented; 60/60 tests pass; 200-order / 100-rider simulator passes with zero errors. Remaining manual step: deploy to Render with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`.
+
+---
+
+### 2026-12-23 - Day 1 improvements: dispatch retry + bonus rate limiting
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Waiting `READY` order fix | Added `OrderRepository.findReadyOrderIdsAwaitingDispatch`, `DispatchService.requeueWaitingReadyOrders` with a 3-second per-order throttle, and called it from `OfferExpirySweeper` so orders that became `READY` with no eligible rider are retried when capacity/availability returns | Added `DispatchFlowTest.waitingReadyOrderIsRequeuedAndOfferedOnceRiderCapacityFreesUp` (rider full -> order waits -> rider delivers -> order offered) |
+| Bonus: rate limiting | Added `ratelimit` package: `RateLimitProperties`, `RateLimitDecision`, `RateLimiter`, `RedisRateLimiter` (atomic Lua `INCR` + `PEXPIRE` fixed window), `InMemoryRateLimiter`, `RateLimitFilter` (login per IP, orders per customer, location per rider, support per user; 429 `RATE_LIMITED` envelope + `Retry-After` + `X-RateLimit-*`; fail-open on Redis outage), CORS exposed headers, env config | Added `RateLimitFlowTest` (3 integration tests), `InMemoryRateLimiterTest` (window reset), `RedisRateLimiterTest` (allow/reject/fail-open) |
+| Load verification | Ran rubric simulator against fresh PostgreSQL + Redis: `--orders 300 --riders 100 --rider-capacity 3` | 300 created/paid/READY/accepted/delivered in 64.8s, 100 riders active, 0 errors, 0 double assignments |
+| Docs | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log with rate-limit design, env vars, 300/100 simulator command/result, and new tests | Counts verified from Surefire XML reports |
+
+**Outcome:** 68/68 tests pass; waiting-order retry and rate limiting verified; 300 orders / 100 riders simulator passes in 64.8s. Remaining: durable Render deployment, plus optional surge-aware assignment and batching.

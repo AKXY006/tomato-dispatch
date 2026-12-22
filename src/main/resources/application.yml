@@ -102,6 +102,13 @@ app:
   payments:
     webhook-secret: ${PAYMENT_WEBHOOK_SECRET:dev-only-webhook-secret-change-me}
     replay-window: ${PAYMENT_WEBHOOK_REPLAY_WINDOW:PT300S}
+  rate-limit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    store: ${RATE_LIMIT_STORE:redis}
+    login-per-minute: ${RATE_LIMIT_LOGIN_PER_MINUTE:20}
+    orders-per-minute: ${RATE_LIMIT_ORDERS_PER_MINUTE:600}
+    location-per-second: ${RATE_LIMIT_LOCATION_PER_SECOND:30}
+    support-per-minute: ${RATE_LIMIT_SUPPORT_PER_MINUTE:30}
 
 logging:
   level:
