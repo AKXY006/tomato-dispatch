@@ -94,14 +94,38 @@ public class TrackingService {
         return emitter;
     }
 
-    public void onOrderStatusChanged(UUID orderId) {
+    /** Persists a status snapshot inside the caller's active transaction. */
+    public void persistStatusEvent(UUID orderId) {
         Order order = orderRepository.findById(orderId).orElse(null);
         if (order == null) {
             return;
         }
         Instant now = Instant.now(clock);
         TrackingSnapshot snapshot = buildSnapshot(order, now);
-        recordTrackingEvent(order, snapshot, now);
+        persistTrackingEvent(order, snapshot, now);
+    }
+
+    /** Persists an assignment snapshot inside the caller's active transaction. */
+    public void persistAssignedEvent(UUID orderId, UUID riderId) {
+        Order order = orderRepository.findById(orderId).orElse(null);
+        if (order == null) {
+            return;
+        }
+        Instant now = Instant.now(clock);
+        TrackingSnapshot snapshot = buildSnapshot(order, now);
+        persistTrackingEvent(order, snapshot, now);
+    }
+
+    /**
+     * After-commit hook: requires the tracking row to be persisted already in
+     * the committing transaction, so this only refreshes/broadcasts SSE.
+     */
+    public void onOrderStatusChanged(UUID orderId) {
+        Order order = orderRepository.findById(orderId).orElse(null);
+        if (order == null) {
+            return;
+        }
+        TrackingSnapshot snapshot = buildSnapshot(order, Instant.now(clock));
 
         if (order.getRiderId() != null && hasSubscribers(orderId)) {
             linkOrderToRider(orderId, order.getRiderId());
@@ -113,6 +137,10 @@ public class TrackingService {
         }
     }
 
+    /**
+     * After-commit hook: requires the tracking row to be persisted already in
+     * the committing transaction, so this only broadcasts SSE.
+     */
     public void onOrderAssigned(UUID orderId, UUID riderId) {
         Order order = orderRepository.findById(orderId).orElse(null);
         if (order == null) {
@@ -123,7 +151,6 @@ public class TrackingService {
         }
         Instant now = Instant.now(clock);
         TrackingSnapshot snapshot = buildSnapshot(order, now);
-        recordTrackingEvent(order, snapshot, now);
         broadcast(orderId, "assigned", snapshot);
     }
 
@@ -212,11 +239,18 @@ public class TrackingService {
                 now);
     }
 
+    private void persistTrackingEvent(Order order, TrackingSnapshot snapshot, Instant timestamp) {
+        Double lat = snapshot.riderLocation() != null ? snapshot.riderLocation().lat() : null;
+        Double lng = snapshot.riderLocation() != null ? snapshot.riderLocation().lng() : null;
+        trackingEventRepository.saveAndFlush(
+                TrackingEvent.of(order.getId(), order.getStatus(), lat, lng, snapshot.etaSeconds(), timestamp));
+    }
+
     private void recordTrackingEvent(Order order, TrackingSnapshot snapshot, Instant timestamp) {
         try {
             Double lat = snapshot.riderLocation() != null ? snapshot.riderLocation().lat() : null;
             Double lng = snapshot.riderLocation() != null ? snapshot.riderLocation().lng() : null;
-            // REQUIRES_NEW ensures writes commit even when triggered from AFTER_COMMIT listeners.
+            // Location pings run outside any transaction, so REQUIRES_NEW commits the timeline row.
             newTxTemplate.executeWithoutResult(status -> trackingEventRepository.saveAndFlush(
                     TrackingEvent.of(order.getId(), order.getStatus(), lat, lng, snapshot.etaSeconds(), timestamp)));
         } catch (RuntimeException ex) {

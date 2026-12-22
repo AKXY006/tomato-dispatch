@@ -17,6 +17,16 @@ public class TrackingEventListener {
         this.trackingService = trackingService;
     }
 
+    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
+    public void persistOrderStatusChanged(OrderStatusChangedEvent event) {
+        trackingService.persistStatusEvent(event.orderId());
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
+    public void persistOrderAssigned(OrderAssignedEvent event) {
+        trackingService.persistAssignedEvent(event.orderId(), event.riderId());
+    }
+
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     public void onOrderStatusChanged(OrderStatusChangedEvent event) {
         trackingService.onOrderStatusChanged(event.orderId());
