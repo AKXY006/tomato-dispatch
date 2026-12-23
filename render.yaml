@@ -6,6 +6,7 @@ services:
     name: tomato-dispatch
     runtime: docker
     plan: free
+    region: singapore
     dockerfilePath: ./Dockerfile
     healthCheckPath: /actuator/health
     autoDeploy: true
