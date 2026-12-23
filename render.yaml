@@ -17,21 +17,19 @@ services:
       - key: DB_PASSWORD
         sync: false
       - key: DB_POOL_MAX_SIZE
-        value: "20"
+        value: "10"
       - key: DB_POOL_MIN_IDLE
-        value: "5"
+        value: "2"
       - key: DB_POOL_CONNECTION_TIMEOUT_MS
-        value: "10000"
+        value: "30000"
       - key: JPA_DDL_AUTO
         value: update
       - key: REDIS_HOST
         sync: false
       - key: REDIS_PORT
-        sync: false
-      - key: REDIS_PASSWORD
-        sync: false
+        value: "6379"
       - key: REDIS_SSL_ENABLED
-        sync: false
+        value: "false"
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_TTL
@@ -42,6 +40,12 @@ services:
         value: "true"
       - key: EVAL_ENABLED
         value: "true"
+      - key: DISPATCH_BATCHING_ENABLED
+        value: "true"
+      - key: DISPATCH_BATCH_MAX_ORDERS
+        value: "2"
+      - key: DISPATCH_BATCH_MAX_DROPOFF_KM
+        value: "3.0"
       - key: TOMCAT_MAX_THREADS
         value: "200"
       - key: TOMCAT_ACCEPT_COUNT
