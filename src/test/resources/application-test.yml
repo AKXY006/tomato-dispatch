@@ -40,6 +40,9 @@ app:
     worker-enabled: false
     max-candidates: 20
     worker-threads: 4
+    surge-radius-multiplier: 2.0
+    surge-demand-supply-ratio: 0.5
+    surge-min-pending-orders: 3
   tracking:
     average-speed-kmh: 25.0
     handover-buffer-seconds: 120

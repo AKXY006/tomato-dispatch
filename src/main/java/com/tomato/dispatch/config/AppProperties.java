@@ -19,7 +19,7 @@ public record AppProperties(
 
     public AppProperties {
         if (dispatch == null) {
-            dispatch = new Dispatch(null, 0, 0, 0, null, null, null, 0, 0);
+            dispatch = new Dispatch(null, 0, 0, 0, null, null, null, 0, 0, null, null, null);
         }
         if (tracking == null) {
             tracking = new Tracking(0, 0, null, null);
@@ -82,7 +82,10 @@ public record AppProperties(
             Boolean workerEnabled,
             Duration expirySweepInterval,
             int maxCandidates,
-            int workerThreads) {
+            int workerThreads,
+            Double surgeRadiusMultiplier,
+            Double surgeDemandSupplyRatio,
+            Integer surgeMinPendingOrders) {
 
         public Dispatch {
             if (offerTtl == null) {
@@ -109,6 +112,15 @@ public record AppProperties(
             }
             if (workerThreads <= 0) {
                 workerThreads = 4;
+            }
+            if (surgeRadiusMultiplier == null || surgeRadiusMultiplier <= 1.0) {
+                surgeRadiusMultiplier = 2.0;
+            }
+            if (surgeDemandSupplyRatio == null || surgeDemandSupplyRatio <= 0.0) {
+                surgeDemandSupplyRatio = 0.5;
+            }
+            if (surgeMinPendingOrders == null || surgeMinPendingOrders < 1) {
+                surgeMinPendingOrders = 3;
             }
         }
     }

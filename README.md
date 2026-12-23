@@ -4,9 +4,9 @@ Backend for a food-delivery marketplace that handles **50,000 orders per day in 
 
 Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, modular monolith.
 
-> **Status:** All 6 days implemented - **68/68 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation (and the 300 orders / 100 riders rubric check in ~65s).
+> **Status:** All 6 days + both bonus features implemented - **70/70 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, surge-aware dispatch, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation and the 300 orders / 100 riders rubric check.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
-> **Live demo (temporary tunnel):** https://space-activities-mats-volleyball.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
+> **Live demo (temporary tunnel):** https://lewis-cbs-symbols-expected.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
 
 ---
 
@@ -100,6 +100,12 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - `RateLimitFilter` applies fixed-window limits on `POST /api/auth/login` (20/min per client IP), `POST /api/orders` (600/min per customer), `POST /api/riders/{id}/location` (30/sec per rider), and `POST /api/support/ask` (30/min per user).
 - Counters are incremented and expired atomically by a Redis Lua script (`rl:<rule>:<subject>:<windowStart>`), so the limits hold across multiple app instances. All limits are env-configurable; if Redis is unavailable the limiter fails open and logs a warning so rate limiting cannot take down order ingestion.
 - Rejections return `429 Too Many Requests` with the standard error envelope (`code: RATE_LIMITED`), `Retry-After`, and `X-RateLimit-Limit/Remaining/Reset` headers.
+
+**Bonus - surge-aware dispatch (done):**
+
+- `DispatchSurgePolicy` samples live demand and supply before each dispatch decision: demand = unassigned `READY` orders, supply = online riders (silent riders excluded immediately). Surge activates when the backlog is at least `DISPATCH_SURGE_MIN_PENDING_ORDERS` and demand/supply is at least `DISPATCH_SURGE_DEMAND_SUPPLY_RATIO`.
+- In surge mode the nearest-rider search radius is multiplied by `DISPATCH_SURGE_RADIUS_MULTIPLIER` (5 km → 10 km by default), and eligible riders within radius are ranked by **committed load** `(activeOrders + pendingOffers) / capacity`, breaking ties by distance. That spreads offers across spare riders instead of filling the single closest rider first.
+- Outside surge the original distance-first order is unchanged. State transitions (`ENABLED` / `DISABLED`) are logged, and admins can inspect the live snapshot at `GET /api/dispatch/surge`.
 
 ---
 
@@ -223,6 +229,9 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `RIDER_SWEEP_ENABLED` | Enable scheduled offline sweeper | `true` |
 | `DISPATCH_OFFER_TTL` | Offer acceptance timeout | `PT30S` |
 | `DISPATCH_RADIUS_KM` | Nearest-rider search radius | `5.0` |
+| `DISPATCH_SURGE_RADIUS_MULTIPLIER` | Radius multiplier while surge is active | `2.0` |
+| `DISPATCH_SURGE_DEMAND_SUPPLY_RATIO` | Minimum unassigned `READY` orders per online rider to trigger surge | `0.5` |
+| `DISPATCH_SURGE_MIN_PENDING_ORDERS` | Minimum unassigned `READY` backlog to trigger surge | `3` |
 | `DISPATCH_QUEUE_TYPE` | `redis` (Streams) or `memory` (tests) | `redis` |
 | `DISPATCH_WORKER_ENABLED` | Start async dispatch & expiry workers | `true` |
 | `TRACKING_AVERAGE_SPEED_KMH` | Urban speed used for ETA | `25.0` |
@@ -471,6 +480,15 @@ curl -X POST http://localhost:8080/api/riders/<riderId>/offers/<offerId>/accept 
 - `409 ORDER_ALREADY_ASSIGNED`: another rider won the order
 - `409 RIDER_AT_CAPACITY`: rider already holds `capacity` active orders (offer is cancelled immediately so the order re-dispatches)
 
+### Surge state (admin)
+
+```bash
+curl http://localhost:8080/api/dispatch/surge \
+  -H "Authorization: Bearer <adminToken>"
+```
+
+Returns `{"surge": false, "readyUnassignedOrders": 2, "onlineRiders": 100, "demandSupplyRatio": 0.02, "baseRadiusKm": 5.0, "effectiveRadiusKm": 5.0}`. When `surge` is `true`, `effectiveRadiusKm` is expanded and offers are load-balanced across available riders.
+
 ---
 
 ## Live Tracking (SSE)
@@ -565,7 +583,7 @@ python3 scripts/simulate.py \
   --webhook-secret whsec_aiopen_r2_test
 ```
 
-Verified on a fresh PostgreSQL + Redis database: 300 orders created, paid, READY, accepted, and delivered by 100 moving riders in **64.8s**, with 0 errors and 0 double assignments (`unique_orders_assigned = 300`).
+Verified on a fresh PostgreSQL + Redis database: **300/300 orders** created, paid, READY, accepted, and delivered by 100 moving riders, `riders_active = 100`, `errors = 0`, `unique_orders_assigned = 300` (zero double assignments). Wall time on this development machine ranged from **~65s** on an idle host to **~198s** during a Windows CPU spike at 90–100% that also produced transient Redis command timeouts — the load still drained fully (300 delivered) thanks to fail-open rate limiting, worker retries, and the waiting-order sweep.
 
 ---
 
@@ -628,9 +646,9 @@ All required endpoints and automated test hooks are implemented.
 mvn test
 ```
 
-- **68 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 6 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook + 3 rate limit filter integration + 1 in-memory limiter unit + 3 Redis limiter unit).
+- **70 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 8 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook + 3 rate limit filter integration + 1 in-memory limiter unit + 3 Redis limiter unit).
 - Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, `InMemoryDispatchQueue`, and `InMemoryRateLimiter`; PostgreSQL and Redis are **not** required for tests.
-- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, waiting `READY` order retried and offered once rider capacity frees up, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, waiting `READY` order retried and offered once rider capacity frees up, surge radius expansion + admin `GET /api/dispatch/surge` snapshot, surge load-balanced offers across riders, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
 - Rate limiting coverage: allowed requests include `X-RateLimit-*` headers, over-limit requests return `429 RATE_LIMITED` with the standard envelope and `Retry-After`, budgets are isolated per customer / user / client IP, fixed windows reset deterministically, and the Redis limiter fails open if Redis is unavailable.
 - Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.
 - Support & eval coverage: grounded tool-call answers for `"where is my order?"` and `"why is it late?"`, delay classification (`PAYMENT_PENDING`, `PAYMENT_FAILED`, `NO_RIDER_AVAILABLE`, `PREP_DELAY`), unknown order never invents a status, RBAC, eval flag off (`404 EVAL_DISABLED`) and flag on exact JSON contract + usable JWTs.
@@ -650,7 +668,7 @@ src/main/java/com/tomato/dispatch/
 │   └── dto/
 ├── riders/          # location store (Redis GEO + ZSET + Lua sweep), offline sweeper, offers lookup
 │   └── dto/
-├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept
+├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept, surge policy + admin endpoint
 │   └── dto/
 ├── ratelimit/       # bonus Redis Lua fixed-window rate limiter + servlet filter
 ├── tracking/        # SSE emitter hub, ETA calculator, timeline persistence
@@ -661,7 +679,7 @@ src/main/java/com/tomato/dispatch/
 ├── eval/            # flag-gated /api/eval/actors test harness
 │   └── dto/
 ├── repository/      # Spring Data repositories
-scripts/simulate.py  # 200-order / 100-moving-rider stdlib simulator
+scripts/simulate.py  # 300-order / 100-moving-rider stdlib simulator
 ├── security/        # JWT service, filter, entry point, access denied handler
 └── web/             # root redirect
 
@@ -688,11 +706,12 @@ AI_USAGE.md
 
 ## Deployment and uptime
 
-**Current live link (temporary):** https://space-activities-mats-volleyball.trycloudflare.com
-- `GET /docs` → Swagger UI
-- `GET /actuator/health` → `UP`
+**Current live link (temporary):** https://lewis-cbs-symbols-expected.trycloudflare.com
+- `GET /docs` → Swagger UI (200)
+- `GET /actuator/health` → `UP` (200)
+- `GET /v3/api-docs` → 17 paths including every required endpoint and `GET /api/dispatch/surge`
 
-This link is a Cloudflare Quick Tunnel to the Dockerized app running on the development machine, verified from outside the local network (`/docs` 200, `/actuator/health` UP, 16 OpenAPI paths including every required endpoint). Because a Quick Tunnel depends on the local machine staying online, the durable submission deployment target is **Render**:
+This link is a Cloudflare Quick Tunnel to the Dockerized app running on the development machine, verified from outside the local network (`/docs` 200, `/actuator/health` `UP`, 17 OpenAPI paths). Because a Quick Tunnel depends on the local machine staying online, the durable submission deployment target is **Render**:
 
 Planned target: **Render** (Docker web service) + managed PostgreSQL + managed Redis, all on free tiers. A `render.yaml` blueprint is included for the web service; create the databases/Redis separately and paste their credentials when prompted.
 
@@ -722,9 +741,9 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 | 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ✅ Done |
 | 6 | AI support with tool calls, eval hooks, simulator, deployment prep, docs | ✅ Done |
 
-**Bonus implemented:** Redis fixed-window rate limiting (`ratelimit/`) with 429 + `Retry-After` + standard error envelope.
+**Bonus implemented:** Redis fixed-window rate limiting (`ratelimit/`) with 429 + `Retry-After` + standard error envelope, and surge-aware dispatch (`DispatchSurgePolicy`) expanding the search radius and balancing offers by rider load.
 
-**Good-to-have (remaining optional bonus):** batching two orders per rider, surge-aware assignment.
+**Good-to-have (remaining optional bonus):** batching two orders per rider.
 
 ---
 

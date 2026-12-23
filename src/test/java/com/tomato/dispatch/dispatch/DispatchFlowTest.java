@@ -1,6 +1,7 @@
 package com.tomato.dispatch.dispatch;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,6 +20,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -29,11 +32,14 @@ import com.tomato.dispatch.domain.Offer;
 import com.tomato.dispatch.domain.OfferStatus;
 import com.tomato.dispatch.domain.Order;
 import com.tomato.dispatch.domain.RiderProfile;
+import com.tomato.dispatch.domain.Role;
+import com.tomato.dispatch.domain.User;
 import com.tomato.dispatch.orders.OrderService;
 import com.tomato.dispatch.repository.AssignmentRepository;
 import com.tomato.dispatch.repository.OfferRepository;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.RiderProfileRepository;
+import com.tomato.dispatch.repository.UserRepository;
 import com.tomato.dispatch.riders.InMemoryLocationStore;
 
 @SpringBootTest
@@ -67,6 +73,18 @@ class DispatchFlowTest {
 
     @Autowired
     private RiderProfileRepository riderProfileRepository;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private PasswordEncoder passwordEncoder;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private DispatchSurgePolicy surgePolicy;
 
     record Actor(UUID id, String token) {
     }
@@ -280,6 +298,122 @@ class DispatchFlowTest {
         assertEquals(200, changeStatus(customer.token(), orderId, "CANCELLED").getResponse().getStatus());
         assertEquals(0, dispatchQueue.size());
         assertNotNull(orderRepository.findById(UUID.fromString(orderId)).orElseThrow().getCancelledAt());
+    }
+
+    @Test
+    void surgeExpandsSearchRadiusAndIsExposedThroughAdminEndpoint() throws Exception {
+        try {
+            resetDispatchBacklog();
+            locationStore.clear();
+
+            Actor customer = register("CUSTOMER");
+            Actor restaurant = register("RESTAURANT");
+            Actor remoteRider = register("RIDER");
+            Instant now = Instant.now();
+            // ~7 km north of the dropoff: outside the normal 5 km radius, inside the 10 km surge radius.
+            locationStore.updateLocation(remoteRider.id(), 12.9716 + 0.063, 77.5946, now);
+
+            UUID orderId = createPaidReadyOrder(customer, restaurant, "disp-surge-radius-1");
+            assertFalse(surgePolicy.evaluate(now).surge());
+            assertTrue(dispatchService.tryDispatch(orderId).isEmpty());
+
+            createPaidReadyOrder(customer, restaurant, "disp-surge-radius-2");
+            createPaidReadyOrder(customer, restaurant, "disp-surge-radius-3");
+
+            DispatchSurgePolicy.SurgeState state = surgePolicy.evaluate(now);
+            assertTrue(state.surge());
+            assertEquals(3, state.readyUnassignedOrders());
+            assertEquals(1, state.onlineRiders());
+            assertEquals(5.0, state.baseRadiusKm(), 0.001);
+            assertEquals(10.0, state.effectiveRadiusKm(), 0.001);
+
+            Offer offer = dispatchService.tryDispatch(orderId).orElseThrow();
+            assertEquals(remoteRider.id(), offer.getRiderId());
+
+            String adminToken = createAndLoginAdmin();
+            mockMvc.perform(get("/api/dispatch/surge")
+                            .header("Authorization", "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.surge").value(true))
+                    .andExpect(jsonPath("$.readyUnassignedOrders").value(3))
+                    .andExpect(jsonPath("$.onlineRiders").value(1))
+                    .andExpect(jsonPath("$.demandSupplyRatio").value(3.0))
+                    .andExpect(jsonPath("$.baseRadiusKm").value(5.0))
+                    .andExpect(jsonPath("$.effectiveRadiusKm").value(10.0));
+            mockMvc.perform(get("/api/dispatch/surge")
+                            .header("Authorization", "Bearer " + customer.token()))
+                    .andExpect(status().isForbidden());
+            mockMvc.perform(get("/api/dispatch/surge"))
+                    .andExpect(status().isUnauthorized());
+        } finally {
+            resetDispatchBacklog();
+        }
+    }
+
+    @Test
+    void surgeBalancesOffersAcrossAvailableRidersInsteadOfFillingClosestRiderFirst() throws Exception {
+        try {
+            resetDispatchBacklog();
+            locationStore.clear();
+
+            Actor customer = register("CUSTOMER");
+            Actor restaurant = register("RESTAURANT");
+            Actor nearerRider = register("RIDER");
+            Actor fartherRider = register("RIDER");
+            Instant now = Instant.now();
+            locationStore.updateLocation(nearerRider.id(), 12.9720, 77.5950, now);
+            locationStore.updateLocation(fartherRider.id(), 12.9728, 77.5958, now);
+
+            UUID firstOrder = createPaidReadyOrder(customer, restaurant, "disp-surge-balance-1");
+            UUID secondOrder = createPaidReadyOrder(customer, restaurant, "disp-surge-balance-2");
+            UUID thirdOrder = createPaidReadyOrder(customer, restaurant, "disp-surge-balance-3");
+
+            DispatchSurgePolicy.SurgeState state = surgePolicy.evaluate(now);
+            assertTrue(state.surge());
+            assertEquals(3, state.readyUnassignedOrders());
+            assertEquals(2, state.onlineRiders());
+
+            Offer firstOffer = dispatchService.tryDispatch(firstOrder).orElseThrow();
+            assertEquals(nearerRider.id(), firstOffer.getRiderId());
+
+            // The closer rider already has one pending offer, so surge mode picks the
+            // least-loaded rider instead of reserving the closer rider's full capacity.
+            Offer secondOffer = dispatchService.tryDispatch(secondOrder).orElseThrow();
+            assertEquals(fartherRider.id(), secondOffer.getRiderId());
+
+            // Both riders now carry one pending offer; distance breaks the tie.
+            Offer thirdOffer = dispatchService.tryDispatch(thirdOrder).orElseThrow();
+            assertEquals(nearerRider.id(), thirdOffer.getRiderId());
+        } finally {
+            resetDispatchBacklog();
+        }
+    }
+
+    private void resetDispatchBacklog() {
+        jdbcTemplate.update("update offers set status = ?, pending_order_id = null where status = ?",
+                OfferStatus.CANCELLED.name(), OfferStatus.PENDING.name());
+        jdbcTemplate.update("update orders set status = ? where status = ? and rider_id is null",
+                "CANCELLED", "READY");
+    }
+
+    private String createAndLoginAdmin() throws Exception {
+        String email = "dispatch-admin-" + UUID.randomUUID() + "@tomato.test";
+        String password = "Password123!";
+        User admin = new User();
+        admin.setEmail(email);
+        admin.setPasswordHash(passwordEncoder.encode(password));
+        admin.setFullName("Dispatch Test Admin");
+        admin.setRole(Role.ADMIN);
+        userRepository.saveAndFlush(admin);
+
+        MvcResult login = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email":"%s","password":"%s"}
+                                """.formatted(email, password)))
+                .andExpect(status().isOk())
+                .andReturn();
+        return JsonPath.read(login.getResponse().getContentAsString(), "$.accessToken");
     }
 
     private UUID createPaidReadyOrder(Actor customer, Actor restaurant, String key) throws Exception {

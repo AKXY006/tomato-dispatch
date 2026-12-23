@@ -114,3 +114,18 @@ This project is built with AI assistance as a pair-programming tool. This log re
 | Docs | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log with rate-limit design, env vars, 300/100 simulator command/result, and new tests | Counts verified from Surefire XML reports |
 
 **Outcome:** 68/68 tests pass; waiting-order retry and rate limiting verified; 300 orders / 100 riders simulator passes in 64.8s. Remaining: durable Render deployment, plus optional surge-aware assignment and batching.
+
+---
+
+### 2026-12-24 - Bonus: surge-aware dispatch + load verification
+
+| Task | AI contribution | Human review / verification |
+|---|---|---|
+| Surge policy | Added `DispatchSurgePolicy` (`evaluate(now)` reads unassigned `READY` orders and online riders; triggers on `DISPATCH_SURGE_MIN_PENDING_ORDERS` + `DISPATCH_SURGE_DEMAND_SUPPLY_RATIO`; logs `ENABLED`/`DISABLED` transitions) and `OrderRepository.countReadyUnassigned` | Thresholds and ratio math reviewed; surge state exposed as an immutable `SurgeState` snapshot |
+| Surge-aware dispatch | Wired `DispatchService` to expand search radius by `DISPATCH_SURGE_RADIUS_MULTIPLIER` and rank eligible riders by committed load `(activeOrders + pendingOffers) / capacity` (distance tie-break) while surge is active; normal distance-first ordering unchanged outside surge | Existing dispatch-flow tests still pass; new tests confirm radius expansion and load-balanced offers |
+| Admin endpoint + config | Added `GET /api/dispatch/surge` (ADMIN only) and `DISPATCH_SURGE_*` settings in `application.yml`, `application-test.yml`, `.env.example` | Live tunnel OpenAPI lists 17 paths including `/api/dispatch/surge`; non-admin access remains forbidden by `@PreAuthorize` |
+| Tests | Added `surgeExpandsSearchRadiusAndIsExposedThroughAdminEndpoint` and `surgeBalancesOffersAcrossAvailableRidersInsteadOfFillingClosestRiderFirst` to `DispatchFlowTest`, plus test backlog cleanup helpers | `mvn test`: **70/70 passing** (verified from Surefire XML: 16 suites, 0 failures, 0 errors) |
+| Load verification | Ran `scripts/simulate.py --orders 300 --riders 100 --rider-capacity 3` against fresh PostgreSQL + Redis on the surge-enabled build | First attempt hit transient Redis timeouts under a host CPU spike and stalled at 299/300 (`PICKED_UP`); after fresh DB/Redis reset the rerun delivered **300/300** with 0 errors and `unique_orders_assigned = 300`. Wall time 197.5s under 90–100% host CPU (earlier idle-host runs: 64.8s–74.2s); the load drained completely despite transient Redis timeouts |
+| Docs + live check | Updated `README.md`, `ARCHITECTURE.md`, `.env.example`, and this log; refreshed the temporary public tunnel URL | Live check via public URL: `/actuator/health` 200 `UP`, `/docs` 200, `/v3/api-docs` 17 paths |
+
+**Outcome:** 70/70 tests pass; both bonus features (Redis rate limiting, surge-aware dispatch) implemented; 300 orders / 100 riders simulator delivers all 300 orders with zero double assignments. Remaining: durable Render deployment (needs user account/login) and optional batching.

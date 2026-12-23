@@ -66,6 +66,7 @@ public class DispatchService {
     private final AssignmentRepository assignmentRepository;
     private final RiderProfileRepository riderProfileRepository;
     private final LocationStore locationStore;
+    private final DispatchSurgePolicy surgePolicy;
     private final DispatchQueue dispatchQueue;
     private final DispatchGuard dispatchGuard;
     private final TransactionTemplate transactionTemplate;
@@ -79,6 +80,7 @@ public class DispatchService {
             AssignmentRepository assignmentRepository,
             RiderProfileRepository riderProfileRepository,
             LocationStore locationStore,
+            DispatchSurgePolicy surgePolicy,
             DispatchQueue dispatchQueue,
             DispatchGuard dispatchGuard,
             TransactionTemplate transactionTemplate,
@@ -90,6 +92,7 @@ public class DispatchService {
         this.assignmentRepository = assignmentRepository;
         this.riderProfileRepository = riderProfileRepository;
         this.locationStore = locationStore;
+        this.surgePolicy = surgePolicy;
         this.dispatchQueue = dispatchQueue;
         this.dispatchGuard = dispatchGuard;
         this.transactionTemplate = transactionTemplate;
@@ -139,6 +142,8 @@ public class DispatchService {
             AppProperties.Dispatch cfg = properties.dispatch();
             double anchorLat = order.getDropoffLat() != null ? order.getDropoffLat() : cfg.defaultLat();
             double anchorLng = order.getDropoffLng() != null ? order.getDropoffLng() : cfg.defaultLng();
+            DispatchSurgePolicy.SurgeState surge = surgePolicy.evaluate(now);
+            double searchRadiusKm = surge.effectiveRadiusKm();
 
             Set<UUID> alreadyOffered = new HashSet<>(offerRepository.findOfferedRiderIdsByOrderId(orderId));
             // Start with the nearest batch for speed; expand if those riders are full or already offered.
@@ -148,7 +153,7 @@ public class DispatchService {
                     : new int[] { cfg.maxCandidates(), 200 };
             for (int candidateLimit : candidateLimits) {
                 List<NearbyRider> nearby = locationStore.findNearest(
-                        anchorLat, anchorLng, cfg.radiusKm(), candidateLimit,
+                        anchorLat, anchorLng, searchRadiusKm, candidateLimit,
                         now, properties.riders().offlineThreshold());
                 if (nearby.isEmpty()) {
                     return Optional.empty();
@@ -165,7 +170,7 @@ public class DispatchService {
                     pendingCounts.put((UUID) row[0], ((Number) row[1]).longValue());
                 }
 
-                chosenRiderId = selectCandidate(nearby, alreadyOffered, profiles, pendingCounts);
+                chosenRiderId = selectCandidate(nearby, alreadyOffered, profiles, pendingCounts, surge.surge());
                 if (chosenRiderId != null || nearby.size() < candidateLimit) {
                     break;
                 }
@@ -185,18 +190,27 @@ public class DispatchService {
     }
 
     /**
-     * Picks the nearest rider who:
+     * Picks a rider who:
      * 1. Has open capacity and fewer {@code activeOrders + pendingOffers} than capacity,
      *    preferring riders who haven't already been offered this order.
      * 2. Falls back to any nearest rider with open {@code activeOrders < capacity}
      *    who hasn't been offered this order yet.
+     * <p>
+     * Normally the nearest eligible rider wins. During surge, eligible riders are
+     * ranked by committed load ratio ({@code (activeOrders + pendingOffers) / capacity})
+     * first and distance second, spreading burst offers across more riders instead
+     * of reserving the closest riders' whole capacity.
      */
     private UUID selectCandidate(List<NearbyRider> nearby,
             Set<UUID> alreadyOffered,
             Map<UUID, RiderProfile> profiles,
-            Map<UUID, Long> pendingCounts) {
+            Map<UUID, Long> pendingCounts,
+            boolean surge) {
         int defaultCapacity = properties.riders().capacity();
         UUID fallbackUnbooked = null;
+        UUID surgeBestRider = null;
+        double surgeBestLoad = Double.MAX_VALUE;
+        double surgeBestDistance = Double.MAX_VALUE;
 
         for (NearbyRider candidate : nearby) {
             UUID riderId = candidate.riderId();
@@ -211,13 +225,22 @@ public class DispatchService {
             }
             long pending = pendingCounts.getOrDefault(riderId, 0L);
             if (activeOrders + pending < capacity) {
-                return riderId;
-            }
-            if (fallbackUnbooked == null) {
+                if (!surge) {
+                    return riderId;
+                }
+                double load = (activeOrders + pending) / (double) capacity;
+                if (load < surgeBestLoad - 1e-9
+                        || (Math.abs(load - surgeBestLoad) <= 1e-9
+                                && candidate.distanceKm() < surgeBestDistance)) {
+                    surgeBestRider = riderId;
+                    surgeBestLoad = load;
+                    surgeBestDistance = candidate.distanceKm();
+                }
+            } else if (fallbackUnbooked == null) {
                 fallbackUnbooked = riderId;
             }
         }
-        return fallbackUnbooked;
+        return surgeBestRider != null ? surgeBestRider : fallbackUnbooked;
     }
 
     /**

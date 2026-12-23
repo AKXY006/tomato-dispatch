@@ -56,4 +56,11 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     List<UUID> findReadyOrderIdsAwaitingDispatch(@Param("ready") OrderStatus ready,
                                                  @Param("pending") OfferStatus pending,
                                                  @Param("readyBefore") Instant readyBefore);
+
+    @Query("""
+            select count(o) from Order o
+             where o.status = :ready
+               and o.riderId is null
+            """)
+    long countReadyUnassigned(@Param("ready") OrderStatus ready);
 }

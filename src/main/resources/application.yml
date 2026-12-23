@@ -94,6 +94,9 @@ app:
     expiry-sweep-interval: ${DISPATCH_EXPIRY_SWEEP_INTERVAL:PT2S}
     max-candidates: ${DISPATCH_MAX_CANDIDATES:20}
     worker-threads: ${DISPATCH_WORKER_THREADS:4}
+    surge-radius-multiplier: ${DISPATCH_SURGE_RADIUS_MULTIPLIER:2.0}
+    surge-demand-supply-ratio: ${DISPATCH_SURGE_DEMAND_SUPPLY_RATIO:0.5}
+    surge-min-pending-orders: ${DISPATCH_SURGE_MIN_PENDING_ORDERS:3}
   tracking:
     average-speed-kmh: ${TRACKING_AVERAGE_SPEED_KMH:25.0}
     handover-buffer-seconds: ${TRACKING_HANDOVER_BUFFER_SECONDS:120}

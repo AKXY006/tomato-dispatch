@@ -61,7 +61,7 @@ This document describes the system design, data model, concurrency strategy, and
 | `config` | Security, CORS, OpenAPI, properties, demo/admin seeding | ✅ Implemented |
 | `orders` | Order creation, idempotency, state machine, status updates | ✅ Implemented (Day 2) |
 | `riders` | Rider profile, capacity, location ingest, offline sweep, offers list | ✅ Implemented (Day 3) |
-| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept | ✅ Implemented (Day 4) |
+| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept, surge-aware radius/load balancing + admin surge state | ✅ Implemented (Day 4 + bonus) |
 | `tracking` | SSE subscriptions, ETA computation, event fan-out | ✅ Implemented (Day 5) |
 | `payments` | HMAC webhook verification, idempotent event processing | ✅ Implemented (Day 5) |
 | `support` | Grounded AI answers via tool calls, delay classification | ✅ Implemented (Day 6) |
@@ -346,6 +346,13 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 - Over-limit requests return `429 Too Many Requests` with the standard error envelope (`code: RATE_LIMITED`), `Retry-After`, and `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` headers (also exposed through CORS).
 - If Redis is temporarily unavailable the limiter fails open (allows the request and logs a warning) so a rate-limit outage cannot block order ingestion. All limits and the store are env-configurable (`RATE_LIMIT_*`).
 
+### 12.1 Surge-aware dispatch (bonus, implemented)
+
+- `DispatchSurgePolicy.evaluate(now)` reads live demand (unassigned `READY` orders via `OrderRepository.countReadyUnassigned`) and supply (online riders from the Redis location store, silent riders excluded immediately). Surge is active when `readyUnassigned >= DISPATCH_SURGE_MIN_PENDING_ORDERS` **and** `readyUnassigned / max(1, onlineRiders) >= DISPATCH_SURGE_DEMAND_SUPPLY_RATIO`.
+- When active, dispatch multiplies the search radius by `DISPATCH_SURGE_RADIUS_MULTIPLIER` (default 5 km → 10 km) and `selectCandidate` ranks eligible riders by committed load `(activeOrders + pendingOffers) / capacity`, breaking ties by distance. Offers therefore spread across spare riders instead of stacking on the closest one; normal mode keeps distance-only ordering.
+- State flips are logged once (`Dispatch surge ENABLED` / `DISABLED`) with demand, supply, ratio, and effective radius. `GET /api/dispatch/surge` (ADMIN only) exposes the same snapshot for operations and tests.
+- Verified by `DispatchFlowTest.surgeExpandsSearchRadiusAndIsExposedThroughAdminEndpoint` and `surgeBalancesOffersAcrossAvailableRidersInsteadOfFillingClosestRiderFirst`; the full 300 orders / 100 riders simulator also runs with surge enabled and still produces zero double assignments.
+
 ---
 
 ## 13. Trade-offs
@@ -382,5 +389,5 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
 | 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
-| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass; `scripts/simulate.py` verified 200 orders / 100 moving riders and 300 orders / 100 riders in 64.8s (all delivered, 0 errors, 0 double assignments); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
-| Bonus | Redis fixed-window rate limiting + waiting `READY` order retry | ✅ 68/68 tests pass (new: waiting-order retry, rate limit 429/envelope/headers/isolation/window reset, Redis limiter Lua + fail-open) |
+| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass; `scripts/simulate.py` verified 200 orders / 100 moving riders and 300 orders / 100 riders end-to-end (300/300 delivered, 0 errors, 0 double assignments; ~65s on an idle host, ~198s under a Windows CPU spike with transient Redis timeouts that still drained fully); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
+| Bonus | Redis fixed-window rate limiting + waiting `READY` order retry + surge-aware radius/load balancing | ✅ 70/70 tests pass (new: waiting-order retry, rate limit 429/envelope/headers/isolation/window reset, Redis limiter Lua + fail-open, surge radius expansion + admin endpoint, surge offer balancing) |
