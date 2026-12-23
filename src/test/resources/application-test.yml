@@ -43,6 +43,10 @@ app:
     surge-radius-multiplier: 2.0
     surge-demand-supply-ratio: 0.5
     surge-min-pending-orders: 3
+  batching:
+    enabled: true
+    max-orders: 2
+    max-dropoff-km: 3.0
   tracking:
     average-speed-kmh: 25.0
     handover-buffer-seconds: 120

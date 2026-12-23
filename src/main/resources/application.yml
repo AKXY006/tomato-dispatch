@@ -97,6 +97,10 @@ app:
     surge-radius-multiplier: ${DISPATCH_SURGE_RADIUS_MULTIPLIER:2.0}
     surge-demand-supply-ratio: ${DISPATCH_SURGE_DEMAND_SUPPLY_RATIO:0.5}
     surge-min-pending-orders: ${DISPATCH_SURGE_MIN_PENDING_ORDERS:3}
+  batching:
+    enabled: ${DISPATCH_BATCHING_ENABLED:true}
+    max-orders: ${DISPATCH_BATCH_MAX_ORDERS:2}
+    max-dropoff-km: ${DISPATCH_BATCH_MAX_DROPOFF_KM:3.0}
   tracking:
     average-speed-kmh: ${TRACKING_AVERAGE_SPEED_KMH:25.0}
     handover-buffer-seconds: ${TRACKING_HANDOVER_BUFFER_SECONDS:120}

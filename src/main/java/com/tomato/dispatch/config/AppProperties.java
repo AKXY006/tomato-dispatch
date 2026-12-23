@@ -14,12 +14,16 @@ public record AppProperties(
         Orders orders,
         Riders riders,
         Dispatch dispatch,
+        Batching batching,
         Tracking tracking,
         Payments payments) {
 
     public AppProperties {
         if (dispatch == null) {
             dispatch = new Dispatch(null, 0, 0, 0, null, null, null, 0, 0, null, null, null);
+        }
+        if (batching == null) {
+            batching = new Batching(null, null, null);
         }
         if (tracking == null) {
             tracking = new Tracking(0, 0, null, null);
@@ -121,6 +125,21 @@ public record AppProperties(
             }
             if (surgeMinPendingOrders == null || surgeMinPendingOrders < 1) {
                 surgeMinPendingOrders = 3;
+            }
+        }
+    }
+
+    public record Batching(Boolean enabled, Integer maxOrders, Double maxDropoffKm) {
+
+        public Batching {
+            if (enabled == null) {
+                enabled = Boolean.TRUE;
+            }
+            if (maxOrders == null || maxOrders < 1) {
+                maxOrders = 2;
+            }
+            if (maxDropoffKm == null || maxDropoffKm <= 0.0) {
+                maxDropoffKm = 3.0;
             }
         }
     }

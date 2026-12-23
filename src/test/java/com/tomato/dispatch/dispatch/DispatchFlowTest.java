@@ -389,6 +389,131 @@ class DispatchFlowTest {
         }
     }
 
+    @Test
+    void batchingPairsSecondOrderFromSameRestaurantWithLoadedRider() throws Exception {
+        try {
+            resetDispatchBacklog();
+            locationStore.clear();
+
+            Actor customer = register("CUSTOMER");
+            Actor restaurant = register("RESTAURANT");
+            Actor batchRider = register("RIDER");
+            Actor otherRider = register("RIDER");
+            Instant now = Instant.now();
+            locationStore.updateLocation(batchRider.id(), 12.9716, 77.5946, now);
+            locationStore.updateLocation(otherRider.id(), 12.9780, 77.6000, now);
+
+            UUID firstOrder = createPaidReadyOrder(customer, restaurant, "disp-batch-1");
+            Offer firstOffer = dispatchService.tryDispatch(firstOrder).orElseThrow();
+            assertEquals(batchRider.id(), firstOffer.getRiderId());
+            acceptOffer(batchRider, firstOffer.getId(), firstOrder);
+
+            // The loaded rider is now farther from the second dropoff than the
+            // other rider, but batching still prefers it for the same restaurant.
+            locationStore.updateLocation(batchRider.id(), 12.9900, 77.6100, now);
+            locationStore.updateLocation(otherRider.id(), 12.9717, 77.5947, now);
+
+            UUID secondOrder = createPaidReadyOrder(customer, restaurant, "disp-batch-2");
+            Offer secondOffer = dispatchService.tryDispatch(secondOrder).orElseThrow();
+            assertEquals(batchRider.id(), secondOffer.getRiderId());
+            acceptOffer(batchRider, secondOffer.getId(), secondOrder);
+
+            assertEquals(2, riderProfileRepository.findByUserId(batchRider.id()).orElseThrow().getActiveOrders());
+            assertEquals(2, assignmentRepository.findByRiderIdAndActiveTrue(batchRider.id()).size());
+            assertEquals(0, riderProfileRepository.findByUserId(otherRider.id()).orElseThrow().getActiveOrders());
+        } finally {
+            resetDispatchBacklog();
+        }
+    }
+
+    @Test
+    void batchingSkipsDifferentRestaurantAndFarDropoff() throws Exception {
+        try {
+            resetDispatchBacklog();
+            locationStore.clear();
+
+            Actor customer = register("CUSTOMER");
+            Actor restaurantA = register("RESTAURANT");
+            Actor restaurantB = register("RESTAURANT");
+            Actor batchRider = register("RIDER");
+            Actor otherRider = register("RIDER");
+            Instant now = Instant.now();
+            locationStore.updateLocation(batchRider.id(), 12.9716, 77.5946, now);
+            locationStore.updateLocation(otherRider.id(), 12.9780, 77.6000, now);
+
+            UUID firstOrder = createPaidReadyOrder(customer, restaurantA, "disp-batch-compat-1");
+            Offer firstOffer = dispatchService.tryDispatch(firstOrder).orElseThrow();
+            assertEquals(batchRider.id(), firstOffer.getRiderId());
+            acceptOffer(batchRider, firstOffer.getId(), firstOrder);
+
+            // Different restaurant: the other rider is closer, so regular
+            // selection picks it and the loaded rider is not batch-paired.
+            locationStore.updateLocation(batchRider.id(), 12.9900, 77.6100, now);
+            locationStore.updateLocation(otherRider.id(), 12.9717, 77.5947, now);
+
+            UUID otherRestaurantOrder = createPaidReadyOrder(customer, restaurantB, "disp-batch-compat-2");
+            Offer otherOffer = dispatchService.tryDispatch(otherRestaurantOrder).orElseThrow();
+            assertEquals(otherRider.id(), otherOffer.getRiderId());
+
+            // Same restaurant but dropoffs are >3 km apart: not batch compatible.
+            locationStore.updateLocation(batchRider.id(), 12.9990, 77.6260, now);
+            locationStore.updateLocation(otherRider.id(), 12.9981, 77.6251, now);
+            UUID farDropoffOrder = createPaidReadyOrder(customer, restaurantA, "disp-batch-compat-3",
+                    12.9980, 77.6250);
+            Offer farOffer = dispatchService.tryDispatch(farDropoffOrder).orElseThrow();
+            assertEquals(otherRider.id(), farOffer.getRiderId());
+        } finally {
+            resetDispatchBacklog();
+        }
+    }
+
+    @Test
+    void batchingStopsAfterTwoOrdersPerRider() throws Exception {
+        try {
+            resetDispatchBacklog();
+            locationStore.clear();
+
+            Actor customer = register("CUSTOMER");
+            Actor restaurant = register("RESTAURANT");
+            Actor batchRider = register("RIDER");
+            Actor otherRider = register("RIDER");
+            Instant now = Instant.now();
+            locationStore.updateLocation(batchRider.id(), 12.9716, 77.5946, now);
+            locationStore.updateLocation(otherRider.id(), 12.9780, 77.6000, now);
+
+            UUID firstOrder = createPaidReadyOrder(customer, restaurant, "disp-batch-limit-1");
+            Offer firstOffer = dispatchService.tryDispatch(firstOrder).orElseThrow();
+            assertEquals(batchRider.id(), firstOffer.getRiderId());
+            acceptOffer(batchRider, firstOffer.getId(), firstOrder);
+
+            // Second order is paired with the loaded rider even though the other
+            // rider is now closer to the dropoff.
+            locationStore.updateLocation(batchRider.id(), 12.9800, 77.6000, now);
+            locationStore.updateLocation(otherRider.id(), 12.9717, 77.5947, now);
+            UUID secondOrder = createPaidReadyOrder(customer, restaurant, "disp-batch-limit-2");
+            Offer secondOffer = dispatchService.tryDispatch(secondOrder).orElseThrow();
+            assertEquals(batchRider.id(), secondOffer.getRiderId());
+            acceptOffer(batchRider, secondOffer.getId(), secondOrder);
+
+            // Batch is full at two orders: the third order goes to the closer rider.
+            UUID thirdOrder = createPaidReadyOrder(customer, restaurant, "disp-batch-limit-3");
+            Offer thirdOffer = dispatchService.tryDispatch(thirdOrder).orElseThrow();
+            assertEquals(otherRider.id(), thirdOffer.getRiderId());
+            assertEquals(2, riderProfileRepository.findByUserId(batchRider.id()).orElseThrow().getActiveOrders());
+        } finally {
+            resetDispatchBacklog();
+        }
+    }
+
+    private void acceptOffer(Actor rider, UUID offerId, UUID orderId) throws Exception {
+        mockMvc.perform(post("/api/riders/" + rider.id() + "/offers/" + offerId + "/accept")
+                        .header("Authorization", "Bearer " + rider.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.offerId").value(offerId.toString()))
+                .andExpect(jsonPath("$.orderId").value(orderId.toString()))
+                .andExpect(jsonPath("$.status").value("ACCEPTED"));
+    }
+
     private void resetDispatchBacklog() {
         jdbcTemplate.update("update offers set status = ?, pending_order_id = null where status = ?",
                 OfferStatus.CANCELLED.name(), OfferStatus.PENDING.name());
@@ -417,7 +542,12 @@ class DispatchFlowTest {
     }
 
     private UUID createPaidReadyOrder(Actor customer, Actor restaurant, String key) throws Exception {
-        String id = createOrder(customer, restaurant, key);
+        return createPaidReadyOrder(customer, restaurant, key, 12.9716, 77.5946);
+    }
+
+    private UUID createPaidReadyOrder(Actor customer, Actor restaurant, String key,
+            double dropoffLat, double dropoffLng) throws Exception {
+        String id = createOrder(customer, restaurant, key, dropoffLat, dropoffLng);
         UUID orderId = UUID.fromString(id);
         assertTrue(orderService.markPaymentSucceeded(orderId, new BigDecimal("598.00")));
         assertEquals(200, changeStatus(restaurant.token(), id, "ACCEPTED").getResponse().getStatus());
@@ -426,6 +556,11 @@ class DispatchFlowTest {
     }
 
     private String createOrder(Actor customer, Actor restaurant, String key) throws Exception {
+        return createOrder(customer, restaurant, key, 12.9716, 77.5946);
+    }
+
+    private String createOrder(Actor customer, Actor restaurant, String key,
+            double dropoffLat, double dropoffLng) throws Exception {
         MvcResult result = mockMvc.perform(post("/api/orders")
                         .header("Authorization", "Bearer " + customer.token())
                         .header("Idempotency-Key", key)
@@ -437,10 +572,10 @@ class DispatchFlowTest {
                                     {"name": "Margherita Pizza", "quantity": 2, "unitPrice": 249.50},
                                     {"name": "Garlic Bread", "quantity": 1, "unitPrice": 99.00}
                                   ],
-                                  "dropoffLat": 12.9716,
-                                  "dropoffLng": 77.5946
+                                  "dropoffLat": %s,
+                                  "dropoffLng": %s
                                 }
-                                """.formatted(restaurant.id())))
+                                """.formatted(restaurant.id(), dropoffLat, dropoffLng)))
                 .andExpect(status().isCreated())
                 .andReturn();
         return JsonPath.read(result.getResponse().getContentAsString(), "$.id");

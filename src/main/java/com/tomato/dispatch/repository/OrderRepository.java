@@ -1,6 +1,7 @@
 package com.tomato.dispatch.repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -63,4 +64,12 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
                and o.riderId is null
             """)
     long countReadyUnassigned(@Param("ready") OrderStatus ready);
+
+    @Query("""
+            select o from Order o
+             where o.riderId in :riderIds
+               and o.status in :statuses
+            """)
+    List<Order> findActiveAssignedByRiderIds(@Param("riderIds") Collection<UUID> riderIds,
+                                             @Param("statuses") Collection<OrderStatus> statuses);
 }

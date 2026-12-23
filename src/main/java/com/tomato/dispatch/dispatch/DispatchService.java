@@ -3,10 +3,12 @@ package com.tomato.dispatch.dispatch;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -33,6 +35,7 @@ import com.tomato.dispatch.repository.AssignmentRepository;
 import com.tomato.dispatch.repository.OfferRepository;
 import com.tomato.dispatch.repository.OrderRepository;
 import com.tomato.dispatch.repository.RiderProfileRepository;
+import com.tomato.dispatch.riders.GeoDistance;
 import com.tomato.dispatch.riders.LocationStore;
 import com.tomato.dispatch.riders.NearbyRider;
 import com.tomato.dispatch.security.AuthUser;
@@ -170,7 +173,16 @@ public class DispatchService {
                     pendingCounts.put((UUID) row[0], ((Number) row[1]).longValue());
                 }
 
-                chosenRiderId = selectCandidate(nearby, alreadyOffered, profiles, pendingCounts, surge.surge());
+                chosenRiderId = null;
+                AppProperties.Batching batching = properties.batching();
+                if (Boolean.TRUE.equals(batching.enabled()) && batching.maxOrders() >= 2) {
+                    Map<UUID, List<Order>> activeOrdersByRider = activeOrdersByRider(profiles, candidateIds);
+                    chosenRiderId = selectBatchPartner(order, nearby, alreadyOffered, profiles,
+                            pendingCounts, activeOrdersByRider, surge.surge());
+                }
+                if (chosenRiderId == null) {
+                    chosenRiderId = selectCandidate(nearby, alreadyOffered, profiles, pendingCounts, surge.surge());
+                }
                 if (chosenRiderId != null || nearby.size() < candidateLimit) {
                     break;
                 }
@@ -187,6 +199,108 @@ public class DispatchService {
             offer.setExpiresAt(now.plus(cfg.offerTtl()));
             return Optional.of(offerRepository.saveAndFlush(offer));
         });
+    }
+
+    /**
+     * Loads active (READY/PICKED_UP) assigned orders only for candidate riders
+     * that the profile reports as already carrying at least one order.
+     */
+    private Map<UUID, List<Order>> activeOrdersByRider(Map<UUID, RiderProfile> profiles, List<UUID> candidateIds) {
+        List<UUID> loadedIds = candidateIds.stream()
+                .filter(id -> {
+                    RiderProfile profile = profiles.get(id);
+                    return profile != null && profile.getActiveOrders() > 0;
+                })
+                .toList();
+        if (loadedIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<UUID, List<Order>> byRider = new HashMap<>();
+        for (Order active : orderRepository.findActiveAssignedByRiderIds(
+                loadedIds, List.of(OrderStatus.READY, OrderStatus.PICKED_UP))) {
+            byRider.computeIfAbsent(active.getRiderId(), key -> new ArrayList<>()).add(active);
+        }
+        return byRider;
+    }
+
+    /**
+     * Bonus batching: prefers an eligible rider who is already carrying an
+     * accepted order from the same restaurant with a nearby dropoff, so the two
+     * orders travel as one batch. The rider must still have capacity, must not
+     * already have been offered this order, and its committed load
+     * ({@code activeOrders + pendingOffers}) must stay below
+     * {@code app.batching.max-orders} (default 2). During surge, compatible
+     * riders are ranked by committed load first and distance second.
+     */
+    private UUID selectBatchPartner(Order incoming,
+            List<NearbyRider> nearby,
+            Set<UUID> alreadyOffered,
+            Map<UUID, RiderProfile> profiles,
+            Map<UUID, Long> pendingCounts,
+            Map<UUID, List<Order>> activeOrdersByRider,
+            boolean surge) {
+        if (activeOrdersByRider.isEmpty()) {
+            return null;
+        }
+        AppProperties.Batching batching = properties.batching();
+        int maxBatchOrders = batching.maxOrders();
+        double maxDropoffKm = batching.maxDropoffKm();
+        int defaultCapacity = properties.riders().capacity();
+        UUID bestRider = null;
+        double bestLoad = Double.MAX_VALUE;
+        double bestDistance = Double.MAX_VALUE;
+
+        for (NearbyRider candidate : nearby) {
+            UUID riderId = candidate.riderId();
+            if (alreadyOffered.contains(riderId)) {
+                continue;
+            }
+            List<Order> activeOrders = activeOrdersByRider.get(riderId);
+            if (activeOrders == null || activeOrders.isEmpty()) {
+                continue;
+            }
+            RiderProfile profile = profiles.get(riderId);
+            int capacity = profile != null ? profile.getCapacity() : defaultCapacity;
+            int active = profile != null ? profile.getActiveOrders() : 0;
+            if (active <= 0 || active >= capacity) {
+                continue;
+            }
+            long pending = pendingCounts.getOrDefault(riderId, 0L);
+            long committed = active + pending;
+            if (committed >= capacity || committed >= maxBatchOrders) {
+                continue;
+            }
+            boolean compatible = activeOrders.stream()
+                    .anyMatch(existing -> isBatchCompatible(incoming, existing, maxDropoffKm));
+            if (!compatible) {
+                continue;
+            }
+            if (!surge) {
+                return riderId;
+            }
+            double load = committed / (double) capacity;
+            if (load < bestLoad - 1e-9
+                    || (Math.abs(load - bestLoad) <= 1e-9 && candidate.distanceKm() < bestDistance)) {
+                bestRider = riderId;
+                bestLoad = load;
+                bestDistance = candidate.distanceKm();
+            }
+        }
+        return bestRider;
+    }
+
+    private boolean isBatchCompatible(Order incoming, Order existing, double maxDropoffKm) {
+        if (!Objects.equals(existing.getRestaurantId(), incoming.getRestaurantId())) {
+            return false;
+        }
+        if (existing.getDropoffLat() == null || existing.getDropoffLng() == null
+                || incoming.getDropoffLat() == null || incoming.getDropoffLng() == null) {
+            return false;
+        }
+        double distanceKm = GeoDistance.haversineKm(
+                existing.getDropoffLat(), existing.getDropoffLng(),
+                incoming.getDropoffLat(), incoming.getDropoffLng());
+        return distanceKm <= maxDropoffKm;
     }
 
     /**

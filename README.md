@@ -4,7 +4,7 @@ Backend for a food-delivery marketplace that handles **50,000 orders per day in 
 
 Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, modular monolith.
 
-> **Status:** All 6 days + both bonus features implemented - **70/70 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, surge-aware dispatch, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation and the 300 orders / 100 riders rubric check.
+> **Status:** All 6 days + all optional bonus features implemented - **73/73 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, surge-aware dispatch, same-restaurant order batching, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation and the 300 orders / 100 riders rubric check.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
 > **Live demo (temporary tunnel):** https://lewis-cbs-symbols-expected.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
 
@@ -106,6 +106,12 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 - `DispatchSurgePolicy` samples live demand and supply before each dispatch decision: demand = unassigned `READY` orders, supply = online riders (silent riders excluded immediately). Surge activates when the backlog is at least `DISPATCH_SURGE_MIN_PENDING_ORDERS` and demand/supply is at least `DISPATCH_SURGE_DEMAND_SUPPLY_RATIO`.
 - In surge mode the nearest-rider search radius is multiplied by `DISPATCH_SURGE_RADIUS_MULTIPLIER` (5 km → 10 km by default), and eligible riders within radius are ranked by **committed load** `(activeOrders + pendingOffers) / capacity`, breaking ties by distance. That spreads offers across spare riders instead of filling the single closest rider first.
 - Outside surge the original distance-first order is unchanged. State transitions (`ENABLED` / `DISABLED`) are logged, and admins can inspect the live snapshot at `GET /api/dispatch/surge`.
+
+**Bonus - same-restaurant order batching (done):**
+
+- When an order becomes `READY`, dispatch first checks whether an eligible online rider is already carrying an accepted order (`READY` / `PICKED_UP`) from the **same restaurant** whose dropoff is within `DISPATCH_BATCH_MAX_DROPOFF_KM` (default 3 km). If so, that rider is offered the new order as a second batch stop before any distance-only selection.
+- Batching is capped at `DISPATCH_BATCH_MAX_ORDERS` (default 2) committed orders per rider (`activeOrders + pendingOffers`) and still requires open rider capacity; a rider with two committed orders is skipped and normal nearest-rider selection resumes. During surge, compatible batch riders are ranked by load then distance.
+- Disable with `DISPATCH_BATCHING_ENABLED=false`. Every offer and assignment stays per-order, so SSE tracking, ETA, atomic accept, and the unique assignment constraint keep working unchanged for each order in the batch.
 
 ---
 
@@ -232,6 +238,9 @@ All supported variables are documented in **[.env.example](.env.example)**. The 
 | `DISPATCH_SURGE_RADIUS_MULTIPLIER` | Radius multiplier while surge is active | `2.0` |
 | `DISPATCH_SURGE_DEMAND_SUPPLY_RATIO` | Minimum unassigned `READY` orders per online rider to trigger surge | `0.5` |
 | `DISPATCH_SURGE_MIN_PENDING_ORDERS` | Minimum unassigned `READY` backlog to trigger surge | `3` |
+| `DISPATCH_BATCHING_ENABLED` | Enable same-restaurant two-order batching preference | `true` |
+| `DISPATCH_BATCH_MAX_ORDERS` | Maximum committed orders (`active + pending`) in a batch | `2` |
+| `DISPATCH_BATCH_MAX_DROPOFF_KM` | Maximum distance between batched dropoffs | `3.0` |
 | `DISPATCH_QUEUE_TYPE` | `redis` (Streams) or `memory` (tests) | `redis` |
 | `DISPATCH_WORKER_ENABLED` | Start async dispatch & expiry workers | `true` |
 | `TRACKING_AVERAGE_SPEED_KMH` | Urban speed used for ETA | `25.0` |
@@ -466,7 +475,7 @@ Allowed for the rider themselves or an admin. Returns only `PENDING`, non-expire
 
 ## Dispatch API
 
-When an order transitions to `READY`, an `OrderReadyEvent` is published and enqueued strictly `AFTER_COMMIT` onto Redis Streams (`dispatch:ready`). Background worker threads pick the nearest available rider and create a 30-second offer.
+When an order transitions to `READY`, an `OrderReadyEvent` is published and enqueued strictly `AFTER_COMMIT` onto Redis Streams (`dispatch:ready`). Background worker threads select a rider and create a 30-second offer: first a compatible same-restaurant batch partner (up to two committed orders per rider), then surge load-balanced candidates, otherwise the nearest available rider.
 
 ### Accept an offer
 
@@ -583,7 +592,7 @@ python3 scripts/simulate.py \
   --webhook-secret whsec_aiopen_r2_test
 ```
 
-Verified on a fresh PostgreSQL + Redis database: **300/300 orders** created, paid, READY, accepted, and delivered by 100 moving riders, `riders_active = 100`, `errors = 0`, `unique_orders_assigned = 300` (zero double assignments). Wall time on this development machine ranged from **~65s** on an idle host to **~198s** during a Windows CPU spike at 90–100% that also produced transient Redis command timeouts — the load still drained fully (300 delivered) thanks to fail-open rate limiting, worker retries, and the waiting-order sweep.
+Verified on a fresh PostgreSQL + Redis database: **300/300 orders** created, paid, READY, accepted, and delivered by 100 moving riders, `riders_active = 100`, `errors = 0`, `unique_orders_assigned = 300` (zero double assignments). Latest run on the batching + surge build (24 Dec) finished in **101.7s** with 90 riders used, 77 same-restaurant rider pairs, and surge `ENABLED`/`DISABLED` transitions logged in the app. Wall time on this development machine ranged from **~65s** on an idle host to **~102–198s** during Windows CPU spikes at 90–100% that also produced transient Redis command timeouts — the load still drained fully (300 delivered) thanks to fail-open rate limiting, worker retries, and the waiting-order sweep. A run hit by container DNS `gaierror`s during a CPU spike was reset and rerun cleanly (`--add-host=host.docker.internal:host-gateway`).
 
 ---
 
@@ -646,9 +655,9 @@ All required endpoints and automated test hooks are implemented.
 mvn test
 ```
 
-- **70 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 8 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook + 3 rate limit filter integration + 1 in-memory limiter unit + 3 Redis limiter unit).
+- **73 tests**, all passing (10 auth + 12 orders + 8 rider integration + 3 Redis store unit + 11 dispatch flow + 5 dispatch race + 2 Redis guard unit + 2 Redis queue recovery unit + 5 payment webhook + 3 SSE tracking + 3 AI support + 2 eval hook + 3 rate limit filter integration + 1 in-memory limiter unit + 3 Redis limiter unit).
 - Uses H2 in PostgreSQL mode, `InMemoryLocationStore`, `InMemoryDispatchQueue`, and `InMemoryRateLimiter`; PostgreSQL and Redis are **not** required for tests.
-- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, waiting `READY` order retried and offered once rider capacity frees up, surge radius expansion + admin `GET /api/dispatch/surge` snapshot, surge load-balanced offers across riders, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
+- Dispatch & concurrency coverage: after-commit enqueue, nearest available selection, late accept `409 OFFER_EXPIRED` + re-queue to next rider, capacity release on delivery, waiting `READY` order retried and offered once rider capacity frees up, surge radius expansion + admin `GET /api/dispatch/surge` snapshot, surge load-balanced offers across riders, same-restaurant batching preferred over a closer idle rider, batching skipped for different restaurants / far dropoffs, batching capped at two orders per rider, 10-thread same-offer race, DB unique constraint race, rider capacity race, parallel worker dedupe, Redis stream consumer-group recovery after a flush/restart (`RedisDispatchQueueTest`), and a **100 riders / 300 orders simulation** with zero double assignments and zero capacity overflow.
 - Rate limiting coverage: allowed requests include `X-RateLimit-*` headers, over-limit requests return `429 RATE_LIMITED` with the standard envelope and `Retry-After`, budgets are isolated per customer / user / client IP, fixed windows reset deterministically, and the Redis limiter fails open if Redis is unavailable.
 - Tracking & payments coverage: decreasing ETA on rider pings, full SSE stream (`snapshot` → `location` → `status` → `DELIVERED`), persisted timeline events, RBAC, HMAC verification over raw body bytes, replay timestamp rejection, duplicate `event_id` idempotency, amount mismatch rollback, and `payment.failed` gate.
 - Support & eval coverage: grounded tool-call answers for `"where is my order?"` and `"why is it late?"`, delay classification (`PAYMENT_PENDING`, `PAYMENT_FAILED`, `NO_RIDER_AVAILABLE`, `PREP_DELAY`), unknown order never invents a status, RBAC, eval flag off (`404 EVAL_DISABLED`) and flag on exact JSON contract + usable JWTs.
@@ -668,7 +677,7 @@ src/main/java/com/tomato/dispatch/
 │   └── dto/
 ├── riders/          # location store (Redis GEO + ZSET + Lua sweep), offline sweeper, offers lookup
 │   └── dto/
-├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept, surge policy + admin endpoint
+├── dispatch/        # Redis Streams queue, Lua order guard, async worker, expiry sweeper, atomic accept, surge policy, batching, admin endpoints
 │   └── dto/
 ├── ratelimit/       # bonus Redis Lua fixed-window rate limiter + servlet filter
 ├── tracking/        # SSE emitter hub, ETA calculator, timeline persistence
@@ -741,9 +750,9 @@ AI assistance is documented honestly in **[AI_USAGE.md](AI_USAGE.md)**: which pa
 | 5 | SSE tracking + ETA, payment webhook (HMAC, replay-safe) | ✅ Done |
 | 6 | AI support with tool calls, eval hooks, simulator, deployment prep, docs | ✅ Done |
 
-**Bonus implemented:** Redis fixed-window rate limiting (`ratelimit/`) with 429 + `Retry-After` + standard error envelope, and surge-aware dispatch (`DispatchSurgePolicy`) expanding the search radius and balancing offers by rider load.
+**Bonus implemented:** Redis fixed-window rate limiting (`ratelimit/`) with 429 + `Retry-After` + standard error envelope; surge-aware dispatch (`DispatchSurgePolicy`) expanding the search radius and balancing offers by rider load; same-restaurant two-order batching with load/dropoff guards.
 
-**Good-to-have (remaining optional bonus):** batching two orders per rider.
+**Good-to-have:** all three optional bonuses (rate limiting, surge-aware assignment, batching two orders per rider) are implemented.
 
 ---
 

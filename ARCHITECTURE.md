@@ -61,7 +61,7 @@ This document describes the system design, data model, concurrency strategy, and
 | `config` | Security, CORS, OpenAPI, properties, demo/admin seeding | ✅ Implemented |
 | `orders` | Order creation, idempotency, state machine, status updates | ✅ Implemented (Day 2) |
 | `riders` | Rider profile, capacity, location ingest, offline sweep, offers list | ✅ Implemented (Day 3) |
-| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept, surge-aware radius/load balancing + admin surge state | ✅ Implemented (Day 4 + bonus) |
+| `dispatch` | Queue consumer, nearest-rider search, offers with TTL, atomic accept, surge-aware radius/load balancing, same-restaurant batching + admin surge state | ✅ Implemented (Day 4 + bonus) |
 | `tracking` | SSE subscriptions, ETA computation, event fan-out | ✅ Implemented (Day 5) |
 | `payments` | HMAC webhook verification, idempotent event processing | ✅ Implemented (Day 5) |
 | `support` | Grounded AI answers via tool calls, delay classification | ✅ Implemented (Day 6) |
@@ -353,6 +353,13 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 - State flips are logged once (`Dispatch surge ENABLED` / `DISABLED`) with demand, supply, ratio, and effective radius. `GET /api/dispatch/surge` (ADMIN only) exposes the same snapshot for operations and tests.
 - Verified by `DispatchFlowTest.surgeExpandsSearchRadiusAndIsExposedThroughAdminEndpoint` and `surgeBalancesOffersAcrossAvailableRidersInsteadOfFillingClosestRiderFirst`; the full 300 orders / 100 riders simulator also runs with surge enabled and still produces zero double assignments.
 
+### 12.2 Same-restaurant order batching (bonus, implemented)
+
+- Before regular candidate selection, `DispatchService.selectBatchPartner` looks for an eligible online rider who already has an accepted order (`READY` or `PICKED_UP`) from the same restaurant and a dropoff within `DISPATCH_BATCH_MAX_DROPOFF_KM` (default 3 km) of the incoming order's dropoff. That rider is offered the second order as a batch partner even if another idle rider is closer.
+- Load guards keep batches bounded: the rider must have open capacity, must not already have been offered this order, and committed load `activeOrders + pendingOffers` must be below both capacity and `DISPATCH_BATCH_MAX_ORDERS` (default 2). A third same-restaurant order falls back to normal nearest-rider/surge selection.
+- Batching is a dispatch preference only: every order still gets its own offer, atomic accept, assignment row, SSE stream, and ETA. Disable with `DISPATCH_BATCHING_ENABLED=false`.
+- Verified by `DispatchFlowTest.batchingPairsSecondOrderFromSameRestaurantWithLoadedRider`, `batchingSkipsDifferentRestaurantAndFarDropoff`, and `batchingStopsAfterTwoOrdersPerRider`.
+
 ---
 
 ## 13. Trade-offs
@@ -389,5 +396,5 @@ PLACED ──▶ ACCEPTED ──▶ READY ──▶ PICKED_UP ──▶ DELIVERE
 | 3 | Location ingest, offline detection, offers list | ✅ 8 rider integration + 3 Redis store unit tests pass; 60s silence marks rider offline & sweeps atomically |
 | 4 | Dispatch worker + atomic accept | ✅ 5 flow + 5 race + 2 Redis guard tests pass (incl. 100 riders / 300 orders, zero double assignment, `409 OFFER_EXPIRED`) |
 | 5 | SSE tracking + ETA, payments webhook | ✅ 3 SSE tracking + 5 webhook tests pass (raw-body HMAC, replay window, dedupe, live ETA updates) |
-| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass; `scripts/simulate.py` verified 200 orders / 100 moving riders and 300 orders / 100 riders end-to-end (300/300 delivered, 0 errors, 0 double assignments; ~65s on an idle host, ~198s under a Windows CPU spike with transient Redis timeouts that still drained fully); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
-| Bonus | Redis fixed-window rate limiting + waiting `READY` order retry + surge-aware radius/load balancing | ✅ 70/70 tests pass (new: waiting-order retry, rate limit 429/envelope/headers/isolation/window reset, Redis limiter Lua + fail-open, surge radius expansion + admin endpoint, surge offer balancing) |
+| 6 | AI support, eval hooks, simulator, deploy prep | ✅ 3 support + 2 eval tests pass; `scripts/simulate.py` verified 200 orders / 100 moving riders and 300 orders / 100 riders end-to-end (300/300 delivered, 0 errors, 0 double assignments; ~65s on an idle host, 101.7s on the latest batching + surge run, up to ~198s under a Windows CPU spike with transient Redis timeouts that still drained fully); deploy with `EVAL_ENABLED=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` |
+| Bonus | Redis fixed-window rate limiting + waiting `READY` order retry + surge-aware radius/load balancing + same-restaurant batching | ✅ 73/73 tests pass (new: waiting-order retry, rate limit 429/envelope/headers/isolation/window reset, Redis limiter Lua + fail-open, surge radius expansion + admin endpoint, surge offer balancing, batch pairing, restaurant/dropoff compatibility, two-order batch cap) |
