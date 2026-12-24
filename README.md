@@ -6,7 +6,7 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 
 > **Status:** All 6 days + all optional bonus features implemented - **73/73 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, surge-aware dispatch, same-restaurant order batching, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation and the 300 orders / 100 riders rubric check.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
-> **Live demo (temporary tunnel):** https://neck-manual-rarely-peas.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
+> **Live demo:** https://tomato-dispatch-n39l.onrender.com — Swagger at `/docs`, health at `/actuator/health`. See [Deployment and uptime](#deployment-and-uptime) for free-tier keep-alive and renewal steps.
 
 ---
 
@@ -715,21 +715,18 @@ AI_USAGE.md
 
 ## Deployment and uptime
 
-**Current live link (temporary):** https://neck-manual-rarely-peas.trycloudflare.com
-- `GET /docs` → Swagger UI (200)
-- `GET /actuator/health` → `UP` (200)
+**Live link:** https://tomato-dispatch-n39l.onrender.com
+- `GET /docs` → Swagger UI (200 after redirect)
+- `GET /actuator/health` → `UP` (200, PostgreSQL + Redis checks)
 - `GET /v3/api-docs` → 17 paths including every required endpoint and `GET /api/dispatch/surge`
+- End-to-end smoke test against the Render URL: **27/27 checks passed** (eval actors, demo logins, order/idempotency/state machine, dispatch offer/accept, location ping, SSE tracking, HMAC webhook, grounded support, RBAC).
 
-This link is a Cloudflare Quick Tunnel to the Dockerized app running on the development machine, verified from outside the local network (`/docs` 200, `/actuator/health` `UP`, 17 OpenAPI paths). Because a Quick Tunnel depends on the local machine staying online, the durable submission deployment target is **Render**:
+Render resources are provisioned in **Singapore** (same region as the database and Redis): web service `tomato-dispatch` (`https://tomato-dispatch-n39l.onrender.com`), PostgreSQL `tomato-db`, and Key Value `tomato-redis`. The service is defined by `render.yaml`; the five secret values (`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `PAYMENT_WEBHOOK_SECRET`) are set in the Render dashboard (never committed).
 
-Render resources are provisioned in **Singapore** (same region as the database and Redis): web service `tomato-dispatch` (`https://tomato-dispatch-n39l.onrender.com`), PostgreSQL `tomato-db`, and Key Value `tomato-redis`. The service is defined by `render.yaml`; the five `sync: false` values (`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `PAYMENT_WEBHOOK_SECRET`) still have to be filled in the Render dashboard before the first successful deploy.
+Keeping the free deployment working until **31 January**:
 
-The submission requires the live link to keep working until **31 January**:
-
-1. Set those five secret values on the Render service and trigger a deploy.
-2. Verify `/docs` and `/actuator/health` on `https://tomato-dispatch-n39l.onrender.com` and replace the temporary URL above with the Render URL.
-3. Keep the free web service awake: `.github/workflows/keepalive.yml` pings `/actuator/health` every 5 minutes from GitHub Actions (no extra account needed). A free uptime monitor such as UptimeRobot or cron-job.org can be added as a backup — use a 10-minute interval or less. One always-on free web service uses ~744 instance hours in a 31-day month, inside Render's 750-hour free allowance, but only if no other free web service shares the workspace.
-4. **Zero-cost PostgreSQL renewal (~21–22 January):** Free Render Postgres expires 30 days after creation (~23 January 2027), before the 31 January deadline. Render allows one free Postgres per workspace, so shortly before expiry delete the old `tomato-db` and create a new Free PostgreSQL 16 in Singapore, then update `DB_URL`, `DB_USERNAME`, and `DB_PASSWORD` on the web service and redeploy. `JPA_DDL_AUTO=update` and `DEMO_SEED=true` recreate the schema and demo accounts automatically; old orders and eval actors are not preserved, which is fine because evaluation creates fresh actors through `POST /api/eval/actors`. The replacement database expires ~30 days later (~21 February), covering the deadline with no payment. (Free Key Value has no expiry and is in-memory only, so nothing needs renewing there.)
+1. `.github/workflows/keepalive.yml` pings `/actuator/health` every 5 minutes from GitHub Actions so the free web service does not pay the ~1 minute cold start (no extra account needed). A free uptime monitor such as UptimeRobot or cron-job.org can be added as a backup — use a 10-minute interval or less. One always-on free web service uses ~744 instance hours in a 31-day month, inside Render's 750-hour free allowance, but only if no other free web service shares the workspace.
+2. **Zero-cost PostgreSQL renewal (~21–22 January):** Free Render Postgres expires 30 days after creation (~23 January 2027), before the 31 January deadline. Render allows one free Postgres per workspace, so shortly before expiry delete the old `tomato-db` and create a new Free PostgreSQL 16 in Singapore, then update `DB_URL`, `DB_USERNAME`, and `DB_PASSWORD` on the web service and redeploy. `JPA_DDL_AUTO=update` and `DEMO_SEED=true` recreate the schema and demo accounts automatically; old orders and eval actors are not preserved, which is fine because evaluation creates fresh actors through `POST /api/eval/actors`. The replacement database expires ~30 days later (~21 February), covering the deadline with no payment. (Free Key Value has no expiry and is in-memory only, so nothing needs renewing there.)
 
 ---
 
