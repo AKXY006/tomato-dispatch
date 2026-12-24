@@ -720,6 +720,7 @@ AI_USAGE.md
 - `GET /actuator/health` → `UP` (200, PostgreSQL + Redis checks)
 - `GET /v3/api-docs` → 17 paths including every required endpoint and `GET /api/dispatch/surge`
 - End-to-end smoke test against the Render URL: **27/27 checks passed** (eval actors, demo logins, order/idempotency/state machine, dispatch offer/accept, location ping, SSE tracking, HMAC webhook, grounded support, RBAC).
+- Render's free instance is **0.1 CPU / 512 MB RAM**; it is meant for functional checks on the live link. The heavy **300 orders / 100 moving riders** load simulator passes on local Docker in ~102s (and in the automated test suite), so run that against `http://localhost:8080` via `docker compose up` rather than the free Render instance.
 
 Render resources are provisioned in **Singapore** (same region as the database and Redis): web service `tomato-dispatch` (`https://tomato-dispatch-n39l.onrender.com`), PostgreSQL `tomato-db`, and Key Value `tomato-redis`. The service is defined by `render.yaml`; the five secret values (`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `PAYMENT_WEBHOOK_SECRET`) are set in the Render dashboard (never committed).
 
