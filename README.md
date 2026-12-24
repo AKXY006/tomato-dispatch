@@ -728,8 +728,8 @@ The submission requires the live link to keep working until **31 January**:
 
 1. Set those five secret values on the Render service and trigger a deploy.
 2. Verify `/docs` and `/actuator/health` on `https://tomato-dispatch-n39l.onrender.com` and replace the temporary URL above with the Render URL.
-3. Point an uptime monitor (UptimeRobot / cron-job.org) at `/actuator/health` every 10 minutes so the free instance does not sleep for long.
-4. Keep in mind the free PostgreSQL instance expires 30 days after creation (~23 January 2027); upgrade it or plan a replacement before then to stay live through 31 January.
+3. Keep the free web service awake: `.github/workflows/keepalive.yml` pings `/actuator/health` every 5 minutes from GitHub Actions (no extra account needed). A free uptime monitor such as UptimeRobot or cron-job.org can be added as a backup — use a 10-minute interval or less. One always-on free web service uses ~744 instance hours in a 31-day month, inside Render's 750-hour free allowance, but only if no other free web service shares the workspace.
+4. **Zero-cost PostgreSQL renewal (~21–22 January):** Free Render Postgres expires 30 days after creation (~23 January 2027), before the 31 January deadline. Render allows one free Postgres per workspace, so shortly before expiry delete the old `tomato-db` and create a new Free PostgreSQL 16 in Singapore, then update `DB_URL`, `DB_USERNAME`, and `DB_PASSWORD` on the web service and redeploy. `JPA_DDL_AUTO=update` and `DEMO_SEED=true` recreate the schema and demo accounts automatically; old orders and eval actors are not preserved, which is fine because evaluation creates fresh actors through `POST /api/eval/actors`. The replacement database expires ~30 days later (~21 February), covering the deadline with no payment. (Free Key Value has no expiry and is in-memory only, so nothing needs renewing there.)
 
 ---
 

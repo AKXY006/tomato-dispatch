@@ -1,0 +1,24 @@
+name: Keep Render service awake
+
+# Render free web services spin down after 15 minutes without inbound traffic.
+# Pinging the health endpoint every 5 minutes keeps the service warm so the
+# evaluation link does not pay a ~1 minute cold start. Runs are free on a
+# public repository and never fail the workflow (curl errors are ignored).
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping Render health endpoint
+        run: |
+          curl -fsS --max-time 90 --retry 2 --retry-delay 5 \
+            https://tomato-dispatch-n39l.onrender.com/actuator/health || true
