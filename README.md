@@ -6,7 +6,7 @@ Built with **Java 21 + Spring Boot 4**, PostgreSQL, and Redis. One deployable, m
 
 > **Status:** All 6 days + all optional bonus features implemented - **73/73 automated tests passing** (including the 100 riders / 300 orders concurrency test, Redis rate limiting, surge-aware dispatch, same-restaurant order batching, live SSE tracking, HMAC payment webhooks, grounded AI support, and eval actors hook). `scripts/simulate.py` runs the 200 orders / 100 moving riders simulation and the 300 orders / 100 riders rubric check.
 > This repository is a deployable Docker image; see [Deployment and uptime](#deployment-and-uptime) for the live URL and environment settings.
-> **Live demo (temporary tunnel):** https://lewis-cbs-symbols-expected.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
+> **Live demo (temporary tunnel):** https://neck-manual-rarely-peas.trycloudflare.com — Swagger at `/docs`, health at `/actuator/health`.
 
 ---
 
@@ -715,21 +715,21 @@ AI_USAGE.md
 
 ## Deployment and uptime
 
-**Current live link (temporary):** https://lewis-cbs-symbols-expected.trycloudflare.com
+**Current live link (temporary):** https://neck-manual-rarely-peas.trycloudflare.com
 - `GET /docs` → Swagger UI (200)
 - `GET /actuator/health` → `UP` (200)
 - `GET /v3/api-docs` → 17 paths including every required endpoint and `GET /api/dispatch/surge`
 
 This link is a Cloudflare Quick Tunnel to the Dockerized app running on the development machine, verified from outside the local network (`/docs` 200, `/actuator/health` `UP`, 17 OpenAPI paths). Because a Quick Tunnel depends on the local machine staying online, the durable submission deployment target is **Render**:
 
-Planned target: **Render** (Docker web service) + managed PostgreSQL + managed Redis, all on free tiers. A `render.yaml` blueprint is included for the web service; create the databases/Redis separately and paste their credentials when prompted.
+Render resources are provisioned in **Singapore** (same region as the database and Redis): web service `tomato-dispatch` (`https://tomato-dispatch-n39l.onrender.com`), PostgreSQL `tomato-db`, and Key Value `tomato-redis`. The service is defined by `render.yaml`; the five `sync: false` values (`DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `PAYMENT_WEBHOOK_SECRET`) still have to be filled in the Render dashboard before the first successful deploy.
 
 The submission requires the live link to keep working until **31 January**:
 
-1. Deploy the Docker image to Render.
-2. Set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `DEMO_SEED`, and (for evaluation) `EVAL_ENABLED=true`.
+1. Set those five secret values on the Render service and trigger a deploy.
+2. Verify `/docs` and `/actuator/health` on `https://tomato-dispatch-n39l.onrender.com` and replace the temporary URL above with the Render URL.
 3. Point an uptime monitor (UptimeRobot / cron-job.org) at `/actuator/health` every 10 minutes so the free instance does not sleep for long.
-4. Verify `/docs` and `/actuator/health` in an incognito window and replace the temporary URL above with the Render URL.
+4. Keep in mind the free PostgreSQL instance expires 30 days after creation (~23 January 2027); upgrade it or plan a replacement before then to stay live through 31 January.
 
 ---
 
